@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 from ai_agent.agent import Agent, AgentError, Tool
 from ai_agent.gateway import GatewayError, LiteLLMGateway
+from ai_agent.telemetry import configure_logging, tracing_from_env
 
 
 def _utc_time(arguments: dict) -> str:
@@ -30,9 +31,11 @@ def main() -> int:
         {"type": "object", "properties": {}, "additionalProperties": False},
         _utc_time,
     )
+    configure_logging()
     try:
         agent = Agent(LiteLLMGateway.from_env(), [demo_tool])
-        result = agent.run([{"role": "user", "content": args.prompt}])
+        with tracing_from_env():
+            result = agent.run([{"role": "user", "content": args.prompt}])
     except (AgentError, GatewayError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(result.answer)

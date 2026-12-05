@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ai_agent.telemetry import Attribute, observe
+
 type Message = dict[str, Any]
 
 
@@ -74,11 +76,18 @@ class Agent:
 
     def run(self, messages: Sequence[Message]) -> AgentResult:
         """Return the answer and newly generated assistant/tool messages."""
+        with observe("agent.run", model_steps=0, tool_calls=0) as event:
+            return self._run(messages, event)
+
+    def _run(
+        self, messages: Sequence[Message], event: dict[str, Attribute]
+    ) -> AgentResult:
         conversation = list(messages)
         definitions = [tool.definition() for tool in self._tools.values()]
         used_ids: set[str] = set()
 
         for step in range(1, self.max_steps + 1):
+            event["model_steps"] = step
             completion = self.gateway.complete(conversation, definitions)
             assistant = completion.message
             calls = assistant.get("tool_calls")
@@ -107,6 +116,7 @@ class Agent:
                 if call_id in used_ids:
                     raise AgentError("The model repeated a tool call ID.")
                 used_ids.add(call_id)
+            event["tool_calls"] = len(used_ids)
             conversation.append(assistant)
             for call_id, name, arguments in batch:
                 conversation.append(
@@ -132,17 +142,24 @@ class Agent:
 
     def _run_tool(self, name: str, arguments: str) -> str:
         tool = self._tools.get(name)
-        if tool is None:
-            return '{"error": "unknown_tool"}'
-        try:
-            parsed = json.loads(arguments)
-        except (ValueError, RecursionError):
-            return '{"error": "invalid_arguments"}'
-        if not isinstance(parsed, dict):
-            return '{"error": "invalid_arguments"}'
-        try:
-            return json.dumps(
-                {"result": tool.handler(parsed)}, ensure_ascii=False, allow_nan=False
-            )
-        except Exception:  # noqa: BLE001 - tool failures are returned to the model.
-            return '{"error": "tool_failed"}'
+        with observe("tool.call") as event:
+            if tool is None:
+                event["error.type"] = "unknown_tool"
+                return '{"error": "unknown_tool"}'
+            event["tool.name"] = tool.name
+            try:
+                parsed = json.loads(arguments)
+            except (ValueError, RecursionError):
+                parsed = None
+            if not isinstance(parsed, dict):
+                event["error.type"] = "invalid_arguments"
+                return '{"error": "invalid_arguments"}'
+            try:
+                return json.dumps(
+                    {"result": tool.handler(parsed)},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            except Exception:  # noqa: BLE001 - tool failures are returned to the model.
+                event["error.type"] = "tool_failed"
+                return '{"error": "tool_failed"}'

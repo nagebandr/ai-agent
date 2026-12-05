@@ -22,3 +22,9 @@ litellm_settings:
   max_budget: 5.0
   budget_duration: 30d
   turn_off_message_logging: true
+  json_logs: true
+  callbacks: ["otel"]
+
+callback_settings:
+  otel:
+    message_logging: false

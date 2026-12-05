@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ai_agent.agent import Completion, Message
+from ai_agent.telemetry import observe, trace_headers
 
 _RESPONSE_LIMIT = 2 * 1024 * 1024
 
@@ -78,6 +79,19 @@ class LiteLLMGateway:
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
     ) -> Completion:
+        with observe("llm.request", model=self.model) as event:
+            try:
+                completion = self._complete(messages, tools)
+            except GatewayError as exc:
+                if exc.status_code is not None:
+                    event["http.response.status_code"] = exc.status_code
+                raise
+            event.update(completion.usage or {})
+            return completion
+
+    def _complete(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> Completion:
         body = {
             "model": self.model,
             "messages": list(messages),
@@ -93,6 +107,7 @@ class LiteLLMGateway:
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                **trace_headers(),
             },
             method="POST",
         )
