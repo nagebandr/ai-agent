@@ -11,6 +11,7 @@ from .instructions import Instructions
 from .native import NativeTools
 from .store import Store
 from .telemetry import Trace
+from .web import serve
 
 
 def main() -> None:
@@ -21,8 +22,10 @@ def main() -> None:
     parser.add_argument("prompt", nargs="?", help="Сообщение агенту")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interactive", action="store_true", help="Интерактивный CLI")
+    mode.add_argument("--web", action="store_true", help="Локальный веб-интерфейс")
     mode.add_argument("--new-chat", action="store_true", help="Начать чат с пустой историей")
     mode.add_argument("--usage", action="store_true", help="Расход токенов по моделям")
+    parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--workspace", type=Path, default=environ.get("AI_AGENT_WORKSPACE"))
     parser.add_argument("--cwd", type=Path, help="Стартовый каталог относительно workspace")
     parser.add_argument(
@@ -37,10 +40,10 @@ def main() -> None:
         default=environ.get("AI_AGENT_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW),
     )
     args = parser.parse_args()
-    if args.prompt is None and not (args.interactive or args.usage or args.new_chat):
+    if args.prompt is None and not (args.interactive or args.web or args.usage or args.new_chat):
         parser.print_help()
         return
-    if args.prompt is not None and (args.interactive or args.usage or args.new_chat):
+    if args.prompt is not None and (args.interactive or args.web or args.usage or args.new_chat):
         parser.error("Передайте сообщение или выберите режим.")
     if args.docker_image and args.docker_image.startswith("-"):
         parser.error("Некорректный образ Docker.")
@@ -111,6 +114,8 @@ def main() -> None:
             new_chat()
         elif args.usage:
             print(json.dumps(store.usage(), ensure_ascii=False, indent=2))
+        elif args.web:
+            serve(store, run, relative_cwd, args.port)
         elif args.interactive:
             while True:
                 prompt = input("> ")
