@@ -44,6 +44,19 @@ export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT='http://127.0.0.1:4318/v1/traces'
 
 Агент по умолчанию обращается к `http://127.0.0.1:4000/v1`. При изменении `LITELLM_PORT` или подключении к командному шлюзу укажите его API URL в `LITELLM_BASE_URL`. Переменная `LITELLM_MODEL` выбирает псевдоним шлюза, по умолчанию `agent`. Ключ провайдера нужен только LiteLLM.
 
+## Локальная модель
+
+Для локальной модели запустите LiteLLM Proxy командой `litellm --config litellm.yaml`. Она направляет запросы
+к локальному серверу модели на порту 8080. Передайте CLI имя маршрута:
+
+```sh
+LITELLM_MODEL=gigachat-lightning python -m ai_agent "Который сейчас час по UTC?"
+```
+
+По умолчанию CLI обращается к `http://127.0.0.1:4000/v1`.
+Адрес можно задать через `LITELLM_BASE_URL`. Если шлюз требует ключ,
+передайте его через `LITELLM_API_KEY`.
+
 ## Маршрутизация, расходы и трассировка
 
 - LiteLLM направляет запросы `agent` в `gpt-4.1-mini` и при сбое маршрута может переключиться на `agent-economy` с моделью `gpt-4.1-nano`. Псевдонимы, резервный маршрут и бюджет определены в [infra/litellm.yaml](infra/litellm.yaml).
