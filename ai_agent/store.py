@@ -59,6 +59,14 @@ class Store:
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY, trace TEXT NOT NULL, data TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS telegram_updates (
+                    stream TEXT NOT NULL, update_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL, job INTEGER REFERENCES jobs(id), reply TEXT,
+                    sent_chars INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (stream, update_id)
+                );
+                CREATE INDEX IF NOT EXISTS telegram_pending ON telegram_updates (stream, update_id)
+                    WHERE delivered = 0;
             """)
             db.execute("BEGIN IMMEDIATE")
             # Existing conversations belong to the first chat.
@@ -78,6 +86,10 @@ class Store:
     def new_chat(self) -> int:
         with closing(self.open()) as db, db:
             return db.execute("INSERT INTO chats DEFAULT VALUES").lastrowid
+
+    def has_chat(self, chat_id: int) -> bool:
+        with closing(self.open()) as db:
+            return db.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone() is not None
 
     def list_chats(self):
         with closing(self.open()) as db:
@@ -99,20 +111,71 @@ class Store:
             """, (chat_id,))]
 
     def submit(self, cwd, prompt: str, source: str, chat_id: int | None = None) -> int:
+        with closing(self.open()) as db, db:
+            return self._submit(db, cwd, prompt, source, chat_id)
+
+    @staticmethod
+    def _submit(db, cwd, prompt, source, chat_id):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_LENGTH:
             raise ValueError(f"Введите сообщение длиной от 1 до {MAX_PROMPT_LENGTH} символов.")
+        job = db.execute(
+            """
+            INSERT INTO jobs (cwd, prompt, source, trace, chat_id)
+            SELECT ?, ?, ?, ?, id FROM chats
+            WHERE id = coalesce(?, (SELECT max(id) FROM chats))
+            """,
+            (cwd, prompt, source, uuid4().hex, chat_id),
+        )
+        if not job.rowcount:
+            raise ValueError("Чат не найден.")
+        return job.lastrowid
+
+    def accept_telegram(self, stream, update_id, message_id, cwd, chat_id, *, prompt=None, reply=None):
         with closing(self.open()) as db, db:
-            job = db.execute(
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM telegram_updates WHERE stream = ? AND update_id = ?",
+                (stream, update_id),
+            ).fetchone():
+                return
+            job = None
+            if prompt is not None:
+                try:
+                    job = self._submit(db, cwd, prompt, "telegram", chat_id)
+                except ValueError as exc:
+                    reply = str(exc)
+            db.execute(
                 """
-                INSERT INTO jobs (cwd, prompt, source, trace, chat_id)
-                SELECT ?, ?, ?, ?, id FROM chats
-                WHERE id = coalesce(?, (SELECT max(id) FROM chats))
+                INSERT INTO telegram_updates (stream, update_id, message_id, job, reply)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (cwd, prompt, source, uuid4().hex, chat_id),
+                (stream, update_id, message_id, job, reply),
             )
-            if not job.rowcount:
-                raise ValueError("Чат не найден.")
-            return job.lastrowid
+
+    def telegram_pending(self, stream):
+        with closing(self.open()) as db:
+            row = db.execute(
+                """
+                SELECT updates.update_id, updates.message_id, updates.reply, updates.sent_chars,
+                       jobs.chat_id, jobs.status, jobs.answer
+                FROM telegram_updates AS updates LEFT JOIN jobs ON updates.job = jobs.id
+                WHERE updates.stream = ? AND updates.delivered = 0
+                  AND (updates.job IS NULL OR jobs.status IN ('done', 'failed'))
+                ORDER BY updates.update_id LIMIT 1
+                """,
+                (stream,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def telegram_sent(self, stream, update_id, sent_chars, done):
+        with closing(self.open()) as db, db:
+            db.execute(
+                """
+                UPDATE telegram_updates SET sent_chars = ?, delivered = ?
+                WHERE stream = ? AND update_id = ?
+                """,
+                (sent_chars, done, stream, update_id),
+            )
 
     def get(self, job: int):
         with closing(self.open()) as db:
