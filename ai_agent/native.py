@@ -1,0 +1,211 @@
+"""Native tool definitions and workspace operations."""
+
+import base64
+import os
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+from .instructions import PROMPT_FILENAME, Instructions
+from .uk_rf import CriminalCode
+
+
+def tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {
+            "type": "object", "properties": properties,
+            "required": required, "additionalProperties": False,
+        },
+    }}
+
+
+STRING = {"type": "string"}
+PATH = {"path": STRING}
+TOOLS = [
+    tool("list_directory", "List children and applicable AGENTS.md. Start here for a new directory.", {
+        **PATH, "offset": {"type": "integer", "minimum": 0},
+    }, ["path"]),
+    tool("read_file", "Read a UTF-8 file starting at a 1-based line number.", {
+        **PATH, "start": {"type": "integer", "minimum": 1},
+    }, ["path"]),
+    tool("edit_file", "Replace one exact match in a UTF-8 file. Empty old text creates a new file.", {
+        **PATH, "old": STRING, "new": STRING,
+    }, ["path", "old", "new"]),
+    tool("load_skill", "Read a task workflow and its directory. Apply it under the system prompt.", {
+        "name": STRING,
+    }, ["name"]),
+    tool("shell", "Execute a command in Docker. List the working directory first to get its AGENTS.md.", {
+        **PATH, "command": STRING,
+    }, ["path", "command"]),
+]
+
+
+UK_RF_SKILL = "uk-rf"
+UK_RF_TOOLS = [
+    tool("uk_rf_search", "Find Criminal Code of Russia articles by number or title keywords.", {
+        "query": STRING,
+    }, ["query"]),
+    tool("uk_rf_article", "Read the article and source edition. Continue at next_offset.", {
+        "number": STRING, "offset": {"type": "integer", "minimum": 0},
+    }, ["number"]),
+]
+
+
+class NativeTools:
+    def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str):
+        self.instructions = instructions
+        self.root = instructions.root
+        self.cwd = cwd
+        self.image = image
+        self.shell_name = shell
+        self.skills = instructions.skills()
+        self.seen_guidance = instructions.guidance(cwd)
+        self.criminal_code = CriminalCode() if UK_RF_SKILL in self.skills else None
+
+    def definitions(self) -> list[dict]:
+        definitions = TOOLS if self.image else TOOLS[:-1]
+        return definitions + UK_RF_TOOLS if self.criminal_code else definitions
+
+    def load_skill(self, name: str) -> dict:
+        _, path = self.skills[name]
+        return {
+            "directory": path.parent.relative_to(self.root).as_posix(),
+            "instructions": self.instructions.read_if_present(path),
+        }
+
+    def list_directory(self, path: Path, offset: int = 0) -> dict:
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Смещение должно быть целым числом от 0.")
+        entries = sorted(
+            (entry for entry in path.iterdir() if entry != self.root / PROMPT_FILENAME),
+            key=lambda entry: entry.name,
+        )
+        page = []
+        for entry in entries[offset:offset + 25]:
+            kind = "file"
+            if entry.is_symlink():
+                kind = "symlink"
+            elif entry.is_dir():
+                kind = "directory"
+            page.append({"name": entry.name, "type": kind})
+        next_offset = offset + len(page)
+        return {
+            "entries": page,
+            "total": len(entries),
+            "next_offset": next_offset if next_offset < len(entries) else None,
+        }
+
+    def read_file(self, path: Path, start: int = 1) -> dict:
+        if type(start) is not int or start < 1 or not path.is_file():
+            raise ValueError("Укажите обычный файл и номер строки от 1.")
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for _ in range(start - 1):
+                if not stream.readline():
+                    return {"text": "", "next_line": None}
+            lines = []
+            size = 0
+            for _ in range(80):
+                line = stream.readline(4001)
+                if len(line) > 4000:
+                    raise ValueError("Строка длиннее 4000 символов.")
+                if not line:
+                    return {"text": "".join(lines), "next_line": None}
+                if size + len(line) > 4000:
+                    break
+                lines.append(line)
+                size += len(line)
+        return {"text": "".join(lines), "next_line": start + len(lines)}
+
+    def edit_file(self, path: Path, old: str, new: str) -> str:
+        if not old:
+            with path.open("x", encoding="utf-8", newline="") as stream:
+                stream.write(new)
+            return "Файл создан."
+        if not path.is_file():
+            raise ValueError("Укажите обычный файл.")
+        with path.open(encoding="utf-8", newline="") as stream:
+            content = stream.read()
+        if content.count(old) != 1:
+            raise ValueError("Старый текст должен встречаться ровно один раз.")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False
+        ) as stream:
+            temp = Path(stream.name)
+            try:
+                stream.write(content.replace(old, new, 1))
+                stream.close()
+                temp.chmod(stat.S_IMODE(path.stat().st_mode))
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+        return "Файл изменён."
+
+    def shell(self, path: Path, command: str) -> dict:
+        if not self.image or not path.is_dir():
+            raise ValueError("Для shell нужен образ Docker и рабочий каталог.")
+        if self.shell_name == "pwsh":
+            encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+            shell_command = ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+        else:
+            shell_command = ["sh", "-c", command]
+        name = f"ai-agent-{uuid4().hex}"
+        argv = [
+            "docker", "run", "--rm", "--name", name, "--network", "none",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--memory", "512m", "--cpus", "1", "--pids-limit", "128",
+            "--mount", f"type=bind,source={self.root},target=/workspace",
+            "--workdir", "/workspace/" + path.relative_to(self.root).as_posix(),
+        ]
+        if os.name == "posix":
+            argv.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        with tempfile.TemporaryDirectory(prefix="ai-agent-shell-") as scratch, tempfile.TemporaryFile() as output:
+            private_prompt = self.root / PROMPT_FILENAME
+            if private_prompt.exists() or private_prompt.is_symlink():
+                if private_prompt.is_symlink() or not private_prompt.is_file():
+                    raise ValueError("SYSTEM_PROMPT.md должен быть обычным файлом.")
+                if private_prompt.stat().st_nlink != 1:
+                    raise ValueError("У файла системного промпта не должно быть жёстких ссылок.")
+                mask = Path(scratch) / PROMPT_FILENAME
+                mask.touch()
+                argv.extend([
+                    "--mount", f"type=bind,source={mask},target=/workspace/{PROMPT_FILENAME},readonly",
+                ])
+            try:
+                result = subprocess.run(
+                    [*argv, self.image, *shell_command], stdout=output,
+                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=45,
+                )
+            except subprocess.TimeoutExpired:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
+                raise ValueError("Истекло время выполнения команды.") from None
+            output.seek(0)
+            return {"exit_code": result.returncode, "output": output.read(4000).decode("utf-8", "replace")}
+
+    def call(self, name: str, arguments: dict):
+        if name == "load_skill":
+            return self.load_skill(**arguments)
+        if self.criminal_code:
+            if name == "uk_rf_search":
+                return self.criminal_code.search(**arguments)
+            if name == "uk_rf_article":
+                return self.criminal_code.article(**arguments)
+        implementation = {
+            "list_directory": self.list_directory, "read_file": self.read_file,
+            "edit_file": self.edit_file, "shell": self.shell,
+        }[name]
+        arguments = dict(arguments)
+        path = self.instructions.path(str(self.cwd / arguments.pop("path")))
+        directory = path if name in {"list_directory", "shell"} else path.parent
+        guides = self.instructions.guidance(directory)
+        changed = {key: value for key, value in guides.items() if self.seen_guidance.get(key) != value}
+        if name in {"edit_file", "shell"} and changed:
+            self.seen_guidance.update(changed)
+            return {"status": "Прочитайте инструкции и повторите вызов.", "instructions": changed}
+        if name == "list_directory":
+            changed = guides
+        result = implementation(path, **arguments)
+        self.seen_guidance.update(changed)
+        return {"result": result, "instructions": changed} if changed else result
