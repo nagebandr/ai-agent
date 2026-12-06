@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from . import jra_skill
+from . import jra_skill, web_skill
 from .instructions import PROMPT_FILENAME, Instructions
 from .uk_rf import CriminalCode
 
@@ -78,6 +78,19 @@ JRA_TOOLS = [
     }, ["path"]),
 ]
 
+WEB_SKILL = "web-search"
+WEB_TOOLS = [
+    tool("search_web", "Search the public web and return links with snippets.", {
+        "query": STRING, "region": STRING, "backend": STRING,
+        "timelimit": {"type": "string", "enum": list(web_skill.TIME_LIMITS)},
+        "max_results": {"type": "integer", "minimum": 1, "maximum": 8},
+        "page": {"type": "integer", "minimum": 1, "maximum": 10},
+    }, ["query"]),
+    tool("fetch_page_content", "Read a public HTML or text page. Continue at next_offset.", {
+        "url": STRING, "offset": {"type": "integer", "minimum": 0},
+        "max_chars": {"type": "integer", "minimum": 1, "maximum": 1200},
+    }, ["url"]),
+]
 
 class NativeTools:
     def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str):
@@ -96,6 +109,8 @@ class NativeTools:
             definitions = definitions + UK_RF_TOOLS
         if JRA_SKILL in self.skills:
             definitions = definitions + JRA_TOOLS
+        if WEB_SKILL in self.skills:
+            definitions = definitions + WEB_TOOLS
         return definitions
 
     def jra_export_calendar(self, path: str, **filters):
@@ -228,6 +243,11 @@ class NativeTools:
     def call(self, name: str, arguments: dict):
         if name == "load_skill":
             return self.load_skill(**arguments)
+        if WEB_SKILL in self.skills:
+            if name == "search_web":
+                return web_skill.search_web(**arguments)
+            if name == "fetch_page_content":
+                return web_skill.fetch_page_content(**arguments)
         if JRA_SKILL in self.skills:
             if name == "jra_schedule":
                 return jra_skill.schedule_page(**arguments)
