@@ -92,8 +92,23 @@ WEB_TOOLS = [
     }, ["url"]),
 ]
 
+CALENDAR_ACTIONS = ("list", "create", "update", "delete")
+REMINDER_ACTIONS = ("list", "create", "cancel")
+AGENDA_TOOLS = {
+    "calendar": tool("calendar", "Local events. Time fields use ISO 8601 with offset.", {
+        "action": {"type": "string", "enum": list(CALENDAR_ACTIONS)}, "id": {"type": "integer"},
+        "title": STRING, "starts_at": STRING, "ends_at": STRING,
+        "start": STRING, "end": STRING, "offset": JRA_OFFSET,
+    }, ["action"]),
+    "reminders": tool("reminders", "Local reminders. Set at (ISO 8601 with offset) or in_seconds.", {
+        "action": {"type": "string", "enum": list(REMINDER_ACTIONS)}, "id": {"type": "integer"},
+        "text": STRING, "at": STRING, "in_seconds": {"type": "integer"}, "offset": JRA_OFFSET,
+    }, ["action"]),
+}
+
+
 class NativeTools:
-    def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str):
+    def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str, *, agenda=None):
         self.instructions = instructions
         self.root = instructions.root
         self.cwd = cwd
@@ -102,6 +117,11 @@ class NativeTools:
         self.skills = instructions.skills()
         self.seen_guidance = instructions.guidance(cwd)
         self.criminal_code = CriminalCode() if UK_RF_SKILL in self.skills else None
+        self.agenda = agenda
+        self.agenda_tools = {
+            name: definition for name, definition in AGENDA_TOOLS.items()
+            if agenda is not None and name in self.skills
+        }
 
     def definitions(self) -> list[dict]:
         definitions = TOOLS if self.image else TOOLS[:-1]
@@ -111,7 +131,7 @@ class NativeTools:
             definitions = definitions + JRA_TOOLS
         if WEB_SKILL in self.skills:
             definitions = definitions + WEB_TOOLS
-        return definitions
+        return definitions + list(self.agenda_tools.values())
 
     def jra_export_calendar(self, path: str, **filters):
         target = self.instructions.path(str(self.cwd / path))
@@ -243,6 +263,14 @@ class NativeTools:
     def call(self, name: str, arguments: dict):
         if name == "load_skill":
             return self.load_skill(**arguments)
+        if name in self.agenda_tools:
+            action = arguments.get("action")
+            allowed = CALENDAR_ACTIONS if name == "calendar" else REMINDER_ACTIONS
+            if action not in allowed:
+                raise ValueError("Неизвестная операция календаря или напоминаний.")
+            prefix = "calendar" if name == "calendar" else "reminder"
+            fields = {key: value for key, value in arguments.items() if key != "action"}
+            return getattr(self.agenda, f"{prefix}_{action}")(**fields)
         if WEB_SKILL in self.skills:
             if name == "search_web":
                 return web_skill.search_web(**arguments)

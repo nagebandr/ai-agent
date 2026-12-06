@@ -17,7 +17,7 @@ dependencies = [
 packages = ["ai_agent"]
 
 [tool.setuptools.package-data]
-ai_agent = ["logo.png", "Putin.png"]
+ai_agent = ["logo.png", "Putin.png", "agenda.js"]
 
 [tool.ruff]
 target-version = "py312"

@@ -4,7 +4,9 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
+from urllib.parse import parse_qs, urlsplit
 
+from .agenda import Agenda
 from .store import MAX_PROMPT_LENGTH
 
 MAX_REQUEST_BYTES = 128000
@@ -190,9 +192,49 @@ button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 2px solid #b82332; outline-offset: 2px; }
 #chat-status { margin: 0 0 .3rem; color: var(--muted); font-size: .85rem; }
 #chat-status:empty, #toggle-chats { display: none; }
+#open-agenda { margin-left: auto; }
+#reminder-alert {
+  display: block;
+  margin: 0 auto .35rem;
+  width: min(100% - 2rem, 47rem);
+  text-align: left;
+  background: #fff1d5;
+  color: #633d0a;
+  border-color: #d6b375;
+}
+#reminder-alert[hidden] { display: none; }
+#reminder-alert:hover:not(:disabled) { background: #ffe5ad; }
+#agenda-dialog {
+  width: min(37rem, calc(100% - 1.5rem));
+  max-height: calc(100% - 2rem);
+  padding: clamp(.75rem, 4vw, 1.5rem);
+  color: var(--ink);
+  background: white;
+  border: 2px solid #8aafd9;
+  border-radius: .85rem;
+}
+#agenda-dialog::backdrop { background: #18294165; }
+#agenda-dialog h2, #agenda-dialog h3 { margin: 0; }
+.agenda-bar { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.agenda-bar + .agenda-bar { margin-top: .75rem; }
+#calendar-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  text-align: center;
+  gap: .2rem;
+  margin-top: .6rem;
+}
+#calendar-days button { padding: .25rem 0; background: white; color: var(--ink); border-color: var(--line); }
+#calendar-days button[aria-pressed="true"] { background: var(--blue); color: white; }
+#calendar-days button.has-events { box-shadow: inset 0 -.2rem #cf7a35; }
+#calendar-events, #agenda-reminders { padding-left: 1.4rem; overflow-wrap: anywhere; }
+#agenda-reminders button { margin-left: .4rem; font-size: .75rem; padding: .2rem .4rem; }
+#agenda-status:empty { display: none; }
 @media (max-width: 43rem) {
   .app { grid-template-columns: minmax(0, 1fr); }
-  #toggle-chats { display: block; margin-left: auto; }
+  #toggle-chats { display: block; }
+  header { gap: .4rem; padding-inline: .55rem; }
+  header button { font-size: .85rem; padding-inline: .45rem; }
   aside {
     display: none;
     position: fixed;
@@ -218,6 +260,7 @@ button:disabled { opacity: .55; cursor: default; }
   <header>
     <img src="/logo.png" alt="" width="36" height="36">
     <h1>Госпромпт AI</h1>
+    <button id="open-agenda" type="button">Календарь</button>
     <button id="toggle-chats" type="button" aria-controls="sidebar" aria-expanded="false">Чаты</button>
   </header>
   <aside id="sidebar" aria-labelledby="chats-heading">
@@ -242,6 +285,7 @@ button:disabled { opacity: .55; cursor: default; }
     </figure>
     <div id="transcript"><div id="jobs" aria-live="polite"></div></div>
     <div class="composer">
+      <button id="reminder-alert" type="button" aria-live="polite" hidden></button>
       <div class="gzhel" aria-hidden="true"></div>
       <p id="chat-status" role="status"></p>
       <form>
@@ -252,6 +296,23 @@ button:disabled { opacity: .55; cursor: default; }
     </div>
   </main>
 </div>
+<dialog id="agenda-dialog" aria-labelledby="agenda-title">
+  <div class="agenda-bar">
+    <h2 id="agenda-title">Календарь</h2>
+    <button id="close-agenda" type="button">Закрыть</button>
+  </div>
+  <div class="agenda-bar">
+    <button id="prev-month" type="button" aria-label="Предыдущий месяц">‹</button>
+    <strong id="calendar-month" aria-live="polite"></strong>
+    <button id="next-month" type="button" aria-label="Следующий месяц">›</button>
+  </div>
+  <div id="calendar-days"></div>
+  <h3 id="calendar-selected"></h3>
+  <ul id="calendar-events"></ul>
+  <h3>Напоминания</h3>
+  <ul id="agenda-reminders"></ul>
+  <p id="agenda-status" role="status"></p>
+</dialog>
 <script>
 function enablePortraitGaze() {
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -560,17 +621,20 @@ paintGzhelBorder();
 enablePortraitGaze();
 initialize();
 </script>
+<script src="/agenda.js"></script>
 </body>
 </html>"""
 
 
 def serve(store, run, cwd, port):
     stop = Event()
+    agenda = Agenda(store)
     page = PAGE.replace("__PROMPT_LENGTH__", str(MAX_PROMPT_LENGTH))
     images = {
         f"/{name}": Path(__file__).with_name(name).read_bytes()
         for name in ("logo.png", "Putin.png")
     }
+    agenda_script = Path(__file__).with_name("agenda.js").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
         def send(self, code, data, content_type="application/json"):
@@ -603,6 +667,10 @@ def serve(store, run, cwd, port):
                 self.send(200, page, "text/html")
             elif self.path in images:
                 self.send(200, images[self.path], "image/png")
+            elif self.path == "/agenda.js":
+                self.send(200, agenda_script, "text/javascript; charset=utf-8")
+            elif self.path.startswith("/agenda/"):
+                self.get_agenda()
             elif self.path == "/chats":
                 self.send(200, store.list_chats())
             elif self.path.startswith("/chats/") and self.path[7:].isascii() and self.path[7:].isdigit() and len(self.path) < 25:
@@ -619,10 +687,26 @@ def serve(store, run, cwd, port):
             else:
                 self.send(404, {"error": "Страница не найдена."})
 
+        def get_agenda(self):
+            try:
+                request = urlsplit(self.path)
+                query = parse_qs(request.query, max_num_fields=10)
+                offset = int(query.get("offset", ["0"])[0])
+                if request.path == "/agenda/calendar":
+                    self.send(200, agenda.calendar_list(
+                        query.get("start", [None])[0], query.get("end", [None])[0], offset, web=True,
+                    ))
+                elif request.path == "/agenda/reminders":
+                    self.send(200, agenda.reminder_list(offset, due_only=query.get("due") == ["1"]))
+                else:
+                    self.send(404, {"error": "Страница не найдена."})
+            except ValueError as exc:
+                self.send(400, {"error": str(exc)})
+
         def do_POST(self):
             if not self.local():
                 return
-            if self.path not in {"/jobs", "/chats"}:
+            if self.path not in {"/jobs", "/chats", "/agenda/reminders/read"}:
                 self.send(404, {"error": "Страница не найдена."})
                 return
             if self.headers.get_content_type() != "application/json":
@@ -637,6 +721,9 @@ def serve(store, run, cwd, port):
                     raise ValueError("Ожидается объект JSON.")
                 if self.path == "/chats":
                     self.send(201, {"id": store.new_chat()})
+                    return
+                if self.path == "/agenda/reminders/read":
+                    self.send(200, agenda.reminder_read(payload["id"]))
                     return
                 chat_id = payload.get("chat_id")
                 if chat_id is not None and (type(chat_id) is not int or not 0 < chat_id < 2**63):

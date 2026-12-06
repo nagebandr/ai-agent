@@ -67,6 +67,17 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS telegram_pending ON telegram_updates (stream, update_id)
                     WHERE delivered = 0;
+                CREATE TABLE IF NOT EXISTS calendar_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    starts_at TEXT NOT NULL, ends_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS calendar_start ON calendar_entries (starts_at, id);
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
+                    due_at TEXT NOT NULL, closed TEXT CHECK (closed IN ('read', 'cancelled'))
+                );
+                CREATE INDEX IF NOT EXISTS reminders_due ON reminders (due_at, id)
+                    WHERE closed IS NULL;
             """)
             db.execute("BEGIN IMMEDIATE")
             # Existing conversations belong to the first chat.

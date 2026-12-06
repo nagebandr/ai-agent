@@ -4,6 +4,7 @@ from os import environ
 from pathlib import Path
 from time import sleep, time
 
+from .agenda import Agenda
 from .agent import Agent
 from .gateway import GatewayClient
 from .generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
@@ -74,6 +75,7 @@ def main() -> None:
         if not cwd.is_dir():
             raise ValueError("Стартовый каталог должен существовать.")
         store = Store(root)
+        agenda = Agenda(store)
         if args.chat is not None and not store.has_chat(args.chat):
             raise ValueError("Чат не найден. Используйте --chats для списка диалогов.")
         budget = int(environ.get("AI_AGENT_TOKEN_BUDGET", "0"))
@@ -93,7 +95,9 @@ def main() -> None:
         started = time()
         error = None
         try:
-            tools = NativeTools(instructions, instructions.path(job["cwd"]), args.docker_image, args.shell)
+            tools = NativeTools(
+                instructions, instructions.path(job["cwd"]), args.docker_image, args.shell, agenda=agenda,
+            )
             agent = Agent(
                 gateway,
                 tools,
