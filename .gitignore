@@ -16,6 +16,7 @@ venv/
 htmlcov/
 
 # Local settings and secrets
+/SYSTEM_PROMPT.md
 .env
 .env.*
 !.env.example
