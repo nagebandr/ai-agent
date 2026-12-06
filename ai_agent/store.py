@@ -23,6 +23,15 @@ def vector(text: str) -> dict[str, float]:
     return {key: count / norm for key, count in counts.items()}
 
 
+def similarity(query, document):
+    return sum(value * document.get(key, 0) for key, value in query.items())
+
+
+def excerpt(text, query):
+    passages = (text[start : start + 500] for start in range(0, len(text), 375))
+    return max(passages, key=lambda passage: similarity(query, vector(passage)), default="")
+
+
 class Store:
     def __init__(self, root: Path):
         state_home = Path(os.environ.get("AI_AGENT_STATE_DIR", Path.home() / ".ai-agent"))
@@ -118,18 +127,25 @@ class Store:
             state = db.execute(
                 "SELECT history, summary FROM state WHERE id = ?", (chat_id,)
             ).fetchone()
+            history = json.loads(state["history"]) if state else []
             candidates = []
-            for row in db.execute(
-                "SELECT job, text, vector FROM memory WHERE chat_id = ?", (chat_id,)
-            ):
-                score = sum(
-                    query.get(key, 0) * value for key, value in json.loads(row["vector"]).items()
-                )
-                if score:
-                    candidates.append((score, row["job"], row["text"]))
-        memory = "\n\n".join(item[2][:500] for item in sorted(candidates, reverse=True)[:3])
+            if query:
+                # The last completed exchanges are already represented in short-term history.
+                for row in db.execute(
+                    """
+                    SELECT job, text, vector FROM memory WHERE chat_id = ?
+                    ORDER BY job DESC LIMIT -1 OFFSET ?
+                    """,
+                    (chat_id, len(history) // 2),
+                ):
+                    score = similarity(query, json.loads(row["vector"]))
+                    if score:
+                        candidates.append((score, row["job"], row["text"]))
+        memory = "\n\n".join(
+            excerpt(item[2], query) for item in sorted(candidates, reverse=True)[:3]
+        )
         return (
-            json.loads(state["history"]) if state else [], memory,
+            history, memory,
             state["summary"] if state else "",
         )
 

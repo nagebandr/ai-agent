@@ -27,3 +27,7 @@ class GenerationLimits:
         if remaining < 1:
             raise ValueError("Лимит ответа не оставляет места для входа в окне контекста.")
         return remaining
+
+    @property
+    def reply_tokens(self) -> int:
+        return min(512, self.window // 8)
