@@ -10,6 +10,7 @@ from .generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
 from .instructions import Instructions
 from .native import NativeTools
 from .store import Store
+from .telegram import TelegramBot, TelegramClient
 from .telemetry import Trace
 from .web import serve
 
@@ -23,9 +24,12 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interactive", action="store_true", help="Интерактивный CLI")
     mode.add_argument("--web", action="store_true", help="Локальный веб-интерфейс")
+    mode.add_argument("--telegram", action="store_true", help="Бот в личном чате Telegram")
+    mode.add_argument("--chats", action="store_true", help="Список общих диалогов")
     mode.add_argument("--new-chat", action="store_true", help="Начать чат с пустой историей")
     mode.add_argument("--usage", action="store_true", help="Расход токенов по моделям")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--chat", type=int, help="ID диалога для CLI или Telegram")
     parser.add_argument("--workspace", type=Path, default=environ.get("AI_AGENT_WORKSPACE"))
     parser.add_argument("--cwd", type=Path, help="Стартовый каталог относительно workspace")
     parser.add_argument(
@@ -40,11 +44,19 @@ def main() -> None:
         default=environ.get("AI_AGENT_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW),
     )
     args = parser.parse_args()
-    if args.prompt is None and not (args.interactive or args.web or args.usage or args.new_chat):
+    if args.prompt is None and not (
+        args.interactive or args.web or args.telegram or args.chats or args.usage or args.new_chat
+    ):
         parser.print_help()
         return
-    if args.prompt is not None and (args.interactive or args.web or args.usage or args.new_chat):
+    if args.prompt is not None and (
+        args.interactive or args.web or args.telegram or args.chats or args.usage or args.new_chat
+    ):
         parser.error("Передайте сообщение или выберите режим.")
+    if args.chat is not None and not (args.prompt is not None or args.interactive or args.telegram):
+        parser.error("--chat используется с сообщением, --interactive или --telegram.")
+    if args.chat is not None and not 0 < args.chat < 2**63:
+        parser.error("Некорректный номер чата.")
     if args.docker_image and args.docker_image.startswith("-"):
         parser.error("Некорректный образ Docker.")
 
@@ -62,6 +74,8 @@ def main() -> None:
         if not cwd.is_dir():
             raise ValueError("Стартовый каталог должен существовать.")
         store = Store(root)
+        if args.chat is not None and not store.has_chat(args.chat):
+            raise ValueError("Чат не найден. Используйте --chats для списка диалогов.")
         budget = int(environ.get("AI_AGENT_TOKEN_BUDGET", "0"))
         if budget < 0:
             raise ValueError("Бюджет должен быть неотрицательным.")
@@ -97,8 +111,10 @@ def main() -> None:
             trace.record("task", started, error=error, source=job["source"])
             trace.export()
 
+    selected_chat = args.chat
+
     def ask(prompt):
-        job = store.submit(relative_cwd, prompt, "cli")
+        job = store.submit(relative_cwd, prompt, "cli", selected_chat)
         while True:
             store.drain(run, until=job)
             result = store.get(job)
@@ -107,15 +123,26 @@ def main() -> None:
             sleep(0.2)
 
     def new_chat():
-        print(f"Создан новый чат №{store.new_chat()}.")
+        nonlocal selected_chat
+        selected_chat = store.new_chat()
+        print(f"Создан новый чат №{selected_chat}.")
 
     try:
         if args.new_chat:
             new_chat()
+        elif args.chats:
+            for chat in store.list_chats():
+                print(f"{chat['id']}\t{chat['title'] or '(пустой чат)'}")
         elif args.usage:
             print(json.dumps(store.usage(), ensure_ascii=False, indent=2))
         elif args.web:
             serve(store, run, relative_cwd, args.port)
+        elif args.telegram:
+            owner = environ.get("AI_AGENT_TELEGRAM_OWNER_ID", "")
+            if not owner.isascii() or not owner.isdecimal():
+                raise ValueError("Укажите числовой AI_AGENT_TELEGRAM_OWNER_ID.")
+            client = TelegramClient(environ.get("AI_AGENT_TELEGRAM_TOKEN", ""))
+            TelegramBot(client, store, relative_cwd, int(owner), selected_chat).serve(run)
         elif args.interactive:
             while True:
                 prompt = input("> ")
