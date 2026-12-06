@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
+from . import jra_skill
 from .instructions import PROMPT_FILENAME, Instructions
 from .uk_rf import CriminalCode
 
@@ -53,6 +54,30 @@ UK_RF_TOOLS = [
     }, ["number"]),
 ]
 
+JRA_SKILL = "jra-racing"
+JRA_FILTERS = {
+    "year": {"type": "integer", "minimum": 2000, "maximum": 2100},
+    "month": {"type": "integer", "minimum": 1, "maximum": 12},
+    "week_of": {"type": "string", "description": "ISO date or 'current' for the current week in Japan"},
+    "grade": STRING, "name": STRING,
+}
+JRA_OFFSET = {"type": "integer", "minimum": 0}
+JRA_TOOLS = [
+    tool("jra_schedule", "Read the official JRA graded-race calendar. Continue at next_offset.", {
+        **JRA_FILTERS, "offset": JRA_OFFSET,
+    }, []),
+    tool("jra_result", "Read official results for one named JRA race. Continue at next_offset.", {
+        "name": STRING, "year": JRA_FILTERS["year"],
+        "race_date": {"type": "string", "description": "ISO date when a race name is ambiguous"},
+        "top": {"type": "integer", "minimum": 0, "description": "Default 3; 0 means all finishers"},
+        "offset": JRA_OFFSET,
+        "include_pedigree": {"type": "boolean"}, "include_corners": {"type": "boolean"},
+    }, ["name"]),
+    tool("jra_export_calendar", "Create a new .ics file in the workspace from the JRA calendar.", {
+        **JRA_FILTERS, **PATH,
+    }, ["path"]),
+]
+
 
 class NativeTools:
     def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str):
@@ -67,7 +92,23 @@ class NativeTools:
 
     def definitions(self) -> list[dict]:
         definitions = TOOLS if self.image else TOOLS[:-1]
-        return definitions + UK_RF_TOOLS if self.criminal_code else definitions
+        if self.criminal_code:
+            definitions = definitions + UK_RF_TOOLS
+        if JRA_SKILL in self.skills:
+            definitions = definitions + JRA_TOOLS
+        return definitions
+
+    def jra_export_calendar(self, path: str, **filters):
+        target = self.instructions.path(str(self.cwd / path))
+        if target.suffix.lower() != ".ics":
+            raise ValueError("Укажите путь к новому файлу .ics.")
+        races = jra_skill.filtered_schedule(**filters)
+        if not races:
+            raise ValueError("По выбранным условиям скачек нет.")
+        result = self.call("edit_file", {"path": path, "old": "", "new": jra_skill.calendar_text(races)})
+        if isinstance(result, dict):
+            return result
+        return {"path": target.relative_to(self.root).as_posix(), "events": len(races)}
 
     def load_skill(self, name: str) -> dict:
         _, path = self.skills[name]
@@ -187,6 +228,13 @@ class NativeTools:
     def call(self, name: str, arguments: dict):
         if name == "load_skill":
             return self.load_skill(**arguments)
+        if JRA_SKILL in self.skills:
+            if name == "jra_schedule":
+                return jra_skill.schedule_page(**arguments)
+            if name == "jra_result":
+                return jra_skill.result_page(**arguments)
+            if name == "jra_export_calendar":
+                return self.jra_export_calendar(**arguments)
         if self.criminal_code:
             if name == "uk_rf_search":
                 return self.criminal_code.search(**arguments)

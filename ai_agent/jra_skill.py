@@ -1,11 +1,13 @@
 import argparse
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
+from pathlib import Path
 from pprint import pprint
 import re
 from typing import Any, Optional
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import NAMESPACE_URL, uuid5
 from bs4 import BeautifulSoup, Tag
-import requests
-from ics import Calendar, Event
 
 SCHEDULE_URL_TEMPLATE = (
     "https://japanracing.jp/en/racing/schedule/graded/list/{year}.html"
@@ -39,10 +41,23 @@ DEFAULT_HEADERS = {
 }
 
 
-def _create_session() -> requests.Session:
-    session = requests.Session()
-    session.headers.update(DEFAULT_HEADERS)
-    return session
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fetch(url: str, params: dict | None = None) -> BeautifulSoup:
+    data = urlencode(params).encode("ascii") if params is not None else None
+    request = Request(url, data=data, headers=DEFAULT_HEADERS)
+    with build_opener(NoRedirects()).open(request, timeout=15) as response:
+        html = response.read(4_000_001)
+    if len(html) > 4_000_000:
+        raise ValueError("Страница JRA превышает допустимый размер.")
+    return BeautifulSoup(html, "html.parser")
+
+
+def today_in_japan() -> date:
+    return datetime.now(timezone(timedelta(hours=9))).date()
 
 
 def _parse_date(date_str: str, year: int, fallback_month: int) -> date:
@@ -105,15 +120,19 @@ def get_schedule(
     Возвращает нативный список словарей Python.
     """
     if year is None:
-        year = date.today().year
+        year = today_in_japan().year
+
+    if type(year) is not int or not 2000 <= year <= 2100:
+        raise ValueError("Укажите год от 2000 до 2100.")
+    if month is not None and (type(month) is not int or not 1 <= month <= 12):
+        raise ValueError("Укажите месяц от 1 до 12.")
+    if date_from and date_to and date_from > date_to:
+        raise ValueError("Начальная дата позже конечной.")
 
     url = SCHEDULE_URL_TEMPLATE.format(year=year)
-    session = _create_session()
-    res = session.get(url, timeout=15)
-    res.raise_for_status()
-    res.encoding = "utf-8"
-
-    soup = BeautifulSoup(res.text, "html.parser")
+    soup = _fetch(url)
+    if not any(soup.find("li", id=month_name) for month_name in MONTH_IDS):
+        raise ValueError("На странице JRA не найдено расписание.")
     races: list[dict[str, Any]] = []
 
     for month_name, month_num in MONTH_IDS.items():
@@ -136,7 +155,7 @@ def get_schedule(
             th_colspan = row.find("th", attrs={"colspan": True})
             if th_colspan:
                 span = th_colspan.find("span")
-                date_text = span.get_text(strip=True) if span else ""
+                date_text = span.get_text(" ", strip=True) if span else th_colspan.get_text(" ", strip=True)
                 current_date = _parse_date(date_text, year, month_num)
 
                 a_tag = th_colspan.find("a")
@@ -145,7 +164,9 @@ def get_schedule(
                 else:
                     # Если названия нет в <a>, берем весь текст кроме <span>
                     full_text = th_colspan.get_text(" ", strip=True)
-                    current_name = full_text.replace(date_text, "", 1).strip()
+                    current_name = re.sub(r"^[A-Za-z]{3}\.?\s+\d{1,2}\s*", "", full_text)
+                    if span:
+                        current_name = full_text.replace(date_text, "", 1).strip()
                 continue
 
             tds = row.find_all("td")
@@ -188,13 +209,13 @@ def get_schedule(
     return races
 
 
-def get_week_races(ref_date: Optional[date] = None) -> list[dict[str, Any]]:
+def get_week_races(ref_date: Optional[date] = None, **filters) -> list[dict[str, Any]]:
     """
     Возвращает скачки текущей недели (с понедельника по воскресенье) относительно ref_date.
     Удобно для вопросов: 'Что было на этой неделе?' / 'Какие скачки на этих выходных?'.
     """
     if ref_date is None:
-        ref_date = date.today()
+        ref_date = today_in_japan()
     start_of_week = ref_date - timedelta(days=ref_date.weekday())
     end_of_week = start_of_week + timedelta(days=6)
 
@@ -202,7 +223,7 @@ def get_week_races(ref_date: Optional[date] = None) -> list[dict[str, Any]]:
     results = []
     for y in sorted(years):
         results.extend(
-            get_schedule(year=y, date_from=start_of_week, date_to=end_of_week)
+            get_schedule(year=y, date_from=start_of_week, date_to=end_of_week, **filters)
         )
     return results
 
@@ -218,15 +239,10 @@ def get_race_results(
     Объединяет таблицу позиций и таблицу участников.
     По умолчанию фильтрует лишние поля и оставляет только top_n=3 для экономии контекста.
     """
-    session = _create_session()
-    res = session.post(RESULTS_POST_URL, data=result_params, timeout=15)
-    res.raise_for_status()
-    res.encoding = "iso-8859-1"
-
-    soup = BeautifulSoup(res.text, "html.parser")
+    soup = _fetch(RESULTS_POST_URL, result_params)
     outer_pos = soup.find("table", class_="running")
     if not outer_pos:
-        return []
+        raise ValueError("На странице результатов JRA не найдена таблица заезда.")
 
     pos_table = outer_pos.find("table", class_="running")
     all_running_tables = soup.find_all("table", class_="running")
@@ -261,7 +277,7 @@ def get_race_results(
     # 2. Парсим таблицу результатов (первые 2 строки — шапка)
     results: list[dict[str, Any]] = []
     if not pos_table:
-        return results
+        raise ValueError("На странице результатов JRA отсутствует таблица финиша.")
 
     rows = pos_table.find_all("tr")[2:]
     for row in rows:
@@ -343,24 +359,105 @@ def get_race_by_name(
     return matched_races
 
 
+def filtered_schedule(year=None, month=None, week_of=None, grade=None, name=None):
+    if week_of is not None:
+        if year is not None or month is not None:
+            raise ValueError("Укажите либо week_of, либо год и месяц.")
+        ref = today_in_japan() if week_of == "current" else date.fromisoformat(week_of)
+        return get_week_races(ref, grade=grade, name_query=name)
+    return get_schedule(year=year, month=month, grade=grade, name_query=name)
+
+
+def _race_summary(race):
+    day = race["date"]
+    return {
+        "date": day.isoformat(), "name": race["name"], "grade": race["grade"],
+        "racecourse": race["racecourse"], "distance_surface": race["distance_surface"],
+        "has_result": race["has_result"], "source": SCHEDULE_URL_TEMPLATE.format(year=day.year),
+    }
+
+
+def _page(rows, offset, limit):
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Смещение должно быть целым числом от 0.")
+    end = offset + limit
+    return {"items": rows[offset:end], "next_offset": end if end < len(rows) else None}
+
+
+def schedule_page(offset=0, **filters):
+    return _page([_race_summary(race) for race in filtered_schedule(**filters)], offset, 6)
+
+
+def result_page(name, year=None, race_date=None, top=3, offset=0,
+                include_pedigree=False, include_corners=False):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Укажите название скачки.")
+    if type(top) is not int or top < 0:
+        raise ValueError("Параметр top должен быть целым числом от 0.")
+    day = date.fromisoformat(race_date) if race_date is not None else None
+    if day is not None:
+        if year is not None and year != day.year:
+            raise ValueError("Год не совпадает с датой скачки.")
+        year = day.year
+    candidates = get_schedule(year=year, name_query=name.strip(), date_from=day, date_to=day)
+    exact = [race for race in candidates if race["name"].casefold() == name.strip().casefold()]
+    candidates = exact or candidates
+    if len(candidates) != 1:
+        return {
+            "status": "ambiguous" if candidates else "not_found",
+            **_page([_race_summary(race) for race in candidates], offset, 6),
+        }
+    race = candidates[0]
+    if not race["has_result"]:
+        return {"status": "unavailable", "race": _race_summary(race)}
+    results = get_race_results(race["result_params"], top_n=top or None,
+                               include_pedigree=include_pedigree, include_corners=include_corners)
+    return {"status": "ok", "race": _race_summary(race), **_page(results, offset, 4)}
+
+
+def calendar_text(races: list[dict[str, Any]]) -> str:
+    def escape(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("\r\n", "\n").replace("\r", "\n").replace(
+            "\n", "\\n"
+        ).replace(",", "\\,").replace(";", "\\;")
+
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Gosprompt AI//JRA//EN"]
+    for race in races:
+        day = race["date"]
+        name = race["name"]
+        course = race["racecourse"]
+        uid = uuid5(NAMESPACE_URL, f"jra/{day}/{name}/{course}")
+        lines.extend([
+            "BEGIN:VEVENT",
+            f"UID:{uid}@jra.gosprompt",
+            f"DTSTAMP:{stamp}",
+            f"DTSTART;VALUE=DATE:{day:%Y%m%d}",
+            f"DTEND;VALUE=DATE:{day + timedelta(days=1):%Y%m%d}",
+            "SUMMARY:" + escape(f"[{race['grade']}] {name}"),
+            "LOCATION:" + escape(course),
+            "URL:" + SCHEDULE_URL_TEMPLATE.format(year=day.year),
+            "END:VEVENT",
+        ])
+    lines.append("END:VCALENDAR")
+
+    folded = []
+    for line in lines:
+        part = ""
+        size = 0
+        for char in line:
+            length = len(char.encode("utf-8"))
+            if size + length > 75:
+                folded.append(part)
+                part, size = " ", 1
+            part += char
+            size += length
+        folded.append(part)
+    return "\r\n".join(folded) + "\r\n"
+
+
 def export_to_ics(races: list[dict[str, Any]], filepath: str) -> str:
-    """
-    Экспортирует список скачек в файл календаря .ics.
-    """
-    cal = Calendar()
-    for r in races:
-        ev = Event()
-        ev.name = f"[{r['grade']}] {r['name']} ({r['racecourse']})"
-        ev.begin = r["date"].isoformat()
-        ev.make_all_day()
-        ev.description = (
-            f"Distance: {r['distance_surface']} | "
-            f"Age/Sex: {r['age_sex']} | "
-            f"1st Prize: ¥{r['prize_1st_jpy']}"
-        )
-        cal.events.add(ev)
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.writelines(cal.serialize_iter())
+    Path(filepath).write_text(calendar_text(races), encoding="utf-8", newline="")
     return filepath
 
 
@@ -375,7 +472,7 @@ def main() -> None:
         "schedule", help="Получить расписание скачек"
     )
     sched_parser.add_argument(
-        "--year", type=int, default=date.today().year, help="Год (20XX)"
+        "--year", type=int, default=today_in_japan().year, help="Год (20XX)"
     )
     sched_parser.add_argument(
         "--month", type=int, default=None, help="Номер месяца (1-12)"
@@ -417,7 +514,7 @@ def main() -> None:
         help="Название скачки (например, 'Japan Cup')",
     )
     res_parser.add_argument(
-        "--year", type=int, default=date.today().year, help="Год проведения"
+        "--year", type=int, default=today_in_japan().year, help="Год проведения"
     )
     res_parser.add_argument(
         "--top",
@@ -450,7 +547,7 @@ def main() -> None:
         pprint(data, sort_dicts=False)
 
     elif args.command == "week":
-        ref = date.fromisoformat(args.date) if args.date else date.today()
+        ref = date.fromisoformat(args.date) if args.date else today_in_japan()
         data = get_week_races(ref_date=ref)
         if args.with_results:
             for r in data:
