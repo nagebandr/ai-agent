@@ -1,165 +1,185 @@
-"""Provider-independent agent loop and tool registration contract."""
+"""Bounded, library-free execution loop for native tool calling."""
 
 import json
-import re
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
-from typing import Any, Protocol
+from contextlib import ExitStack
+from subprocess import SubprocessError
+from time import time
 
-from ai_agent.telemetry import Attribute, observe
-
-type Message = dict[str, Any]
-
-
-class AgentError(RuntimeError):
-    """The model did not produce a usable answer within the run limits."""
+from .gateway import GatewayError
+from .generation import COMPACTION_MAX_TOKENS, GenerationLimits, estimate
+from .mcp import connect
 
 
-@dataclass(frozen=True)
-class Completion:
-    message: Message
-    finish_reason: str
-    usage: dict[str, int] | None = None
-
-
-class ChatGateway(Protocol):
-    def complete(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
-    ) -> Completion: ...
-
-
-@dataclass(frozen=True)
-class Tool:
-    name: str
-    description: str
-    parameters: dict[str, Any]
-    handler: Callable[[dict[str, Any]], Any]
-
-    def definition(self) -> dict[str, Any]:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": self.parameters,
-            },
-        }
-
-
-@dataclass(frozen=True)
-class AgentResult:
-    answer: str
-    messages: tuple[Message, ...]
+MAX_STEPS = 12
+MAX_TOOLS_PER_STEP = 8
+MIN_TOOL_OUTPUT_BYTES = 160
+MAX_TOOL_OUTPUT_BYTES = 6000
+COMPACTION_INPUT_MARGIN = 100
+COMPACTION_TRIM_MARGIN = 50
+SUMMARY_PROMPT = "Кратко резюмируй диалог. Сохрани факты и незавершённые задачи."
 
 
 class Agent:
-    def __init__(
-        self,
-        gateway: ChatGateway,
-        tools: Iterable[Tool] = (),
-        *,
-        max_steps: int = 8,
-        max_tool_calls: int = 16,
-    ) -> None:
-        if max_steps < 1 or max_tool_calls < 1:
-            raise ValueError("Agent limits must be positive.")
+    def __init__(self, gateway, native, mcp_config, window, record, budget=0, spent=0):
         self.gateway = gateway
-        self.max_steps = max_steps
-        self.max_tool_calls = max_tool_calls
-        self._tools: dict[str, Tool] = {}
-        for tool in tools:
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool.name):
-                raise ValueError("Invalid tool name.")
-            if tool.name in self._tools:
-                raise ValueError(f"Duplicate tool: {tool.name}")
-            self._tools[tool.name] = tool
+        self.native = native
+        self.mcp_config = mcp_config
+        self.limits = GenerationLimits(window)
+        self.record = record
+        self.budget = budget
+        self.spent = spent
 
-    def run(self, messages: Sequence[Message]) -> AgentResult:
-        """Return the answer and newly generated assistant/tool messages."""
-        with observe("agent.run", model_steps=0, tool_calls=0) as event:
-            return self._run(messages, event)
+    def chat(self, messages, tools=None, *, max_tokens=None):
+        estimated = estimate([messages, tools])
+        if estimated > self.limits.input_limit(max_tokens or 0):
+            raise GatewayError("Запрос превышает окно контекста с учётом лимита ответа.")
+        if self.budget and self.spent + estimated + (max_tokens or 0) > self.budget:
+            raise GatewayError("Исчерпан бюджет токенов рабочего пространства.")
+        started = time()
+        usage = {}
+        error = None
+        try:
+            message, usage = self.gateway.chat(messages, tools, max_tokens=max_tokens)
+            if not usage.get("total_tokens"):
+                generated = estimate(message)
+                usage = {
+                    "prompt_tokens": estimated,
+                    "completion_tokens": generated,
+                    "total_tokens": estimated + generated,
+                    "estimated": True,
+                }
+            self.spent += usage["total_tokens"]
+            return message
+        except Exception as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            self.record(
+                "llm", started, model=self.gateway.model,
+                max_tokens=max_tokens, usage=usage, error=error,
+            )
 
-    def _run(
-        self, messages: Sequence[Message], event: dict[str, Attribute]
-    ) -> AgentResult:
-        conversation = list(messages)
-        definitions = [tool.definition() for tool in self._tools.values()]
-        used_ids: set[str] = set()
+    def prepare_context(self, history, memory, summary, history_limit):
+        summary_limit = self.limits.input_limit(COMPACTION_MAX_TOKENS) - COMPACTION_INPUT_MARGIN
+        context = []
+        if memory:
+            context.append({"role": "user", "content": "Найденные прошлые сообщения:\n" + memory})
+        if summary:
+            context.append({"role": "user", "content": "Резюме прошлых сообщений:\n" + summary})
+        recent = []
+        while history and estimate([context, history]) > history_limit:
+            recent.append(history.pop(0))
+            recent.append(history.pop(0))
+        if recent:
+            source = [summary, *(
+                f"{item['role']}: {item['content']}" for item in recent
+            )]
+            while len(source) > 2 and estimate("\n".join(source)) > summary_limit:
+                source.pop(1)
+            if estimate("\n".join(source)) > summary_limit:
+                remaining = max(0, (summary_limit - COMPACTION_TRIM_MARGIN - estimate(summary)) * 2)
+                source = [summary, source[-1].encode()[:remaining].decode("utf-8", "ignore")]
+            if estimate("\n".join(source)) <= summary_limit:
+                compacted = self.chat([
+                    {"role": "system", "content": SUMMARY_PROMPT},
+                    {"role": "user", "content": "\n".join(source)},
+                ], max_tokens=COMPACTION_MAX_TOKENS).get("content")
+                if isinstance(compacted, str) and compacted.strip():
+                    summary = compacted
+                    context = [{"role": "user", "content": "Резюме прошлых сообщений:\n" + summary}]
+        while context and estimate([context, history]) > history_limit:
+            context.pop(0)
 
-        for step in range(1, self.max_steps + 1):
-            event["model_steps"] = step
-            completion = self.gateway.complete(conversation, definitions)
-            assistant = completion.message
-            calls = assistant.get("tool_calls")
-            if assistant.get("role") != "assistant":
-                raise AgentError(
-                    "Gateway response did not contain an assistant message."
+        return context, summary
+
+    def run(self, prompt, history, memory, summary):
+        limit = self.limits.input_limit()
+        with ExitStack() as stack:
+            external, handlers = connect(stack, self.mcp_config)
+            native_definitions = self.native.definitions()
+            native_names = {item["function"]["name"] for item in native_definitions}
+            definitions = native_definitions + external
+            system_text = self.native.instructions.system(self.native.cwd, self.native.skills)
+            system = {"role": "system", "content": system_text}
+            user = {"role": "user", "content": prompt}
+            fixed = estimate([system, user, definitions])
+            if fixed >= limit:
+                raise GatewayError("Инструкции, инструменты и запрос превышают окно контекста.")
+            context, summary = self.prepare_context(
+                history, memory, summary, (limit - fixed) // 2
+            )
+
+            groups = []
+            for _ in range(MAX_STEPS):
+                prefix = [system, *context, *history, user]
+                while groups and estimate([prefix, groups, definitions]) > limit:
+                    if len(groups) > 1:
+                        groups.pop(0)
+                    elif history:
+                        del history[:2]
+                        prefix = [system, *context, *history, user]
+                    elif context:
+                        context.pop(0)
+                        prefix = [system, *context, user]
+                    else:
+                        raise GatewayError("Вызов инструмента превышает окно контекста.")
+                messages = [*prefix, *(item for group in groups for item in group)]
+                message = self.chat(messages, definitions)
+                calls = message.get("tool_calls", [])
+                truncated = message.pop("finish_reason", None) == "length"
+                if truncated and (calls or not message["content"]):
+                    raise GatewayError("Модель достигла лимита генерации на шлюзе.")
+                if not calls:
+                    answer = message["content"]
+                    if isinstance(answer, str) and answer.strip():
+                        return answer, history, summary
+                    raise GatewayError("Модель вернула пустой текстовый ответ.")
+                if len(calls) > MAX_TOOLS_PER_STEP:
+                    raise GatewayError(f"Слишком много инструментов за шаг. Максимум {MAX_TOOLS_PER_STEP}.")
+                allowance = max(
+                    MIN_TOOL_OUTPUT_BYTES,
+                    min(MAX_TOOL_OUTPUT_BYTES, (limit - fixed) * 2 // len(calls)),
                 )
-            if calls is None or calls == []:
-                content = assistant.get("content")
-                if completion.finish_reason != "stop" or not isinstance(content, str):
-                    raise AgentError("The model did not finish with a text answer.")
-                conversation.append(assistant)
-                return AgentResult(content, tuple(conversation[len(messages) :]))
+                groups.append([
+                    message,
+                    *(self.call_tool(call, native_names, handlers, allowance) for call in calls),
+                ])
+        raise GatewayError("Достигнут предел шагов. Уточните задачу или продолжите её новым сообщением.")
 
-            if completion.finish_reason != "tool_calls" or not isinstance(calls, list):
-                raise AgentError("The model returned an incomplete tool call.")
-            if (
-                step == self.max_steps
-                or len(used_ids) + len(calls) > self.max_tool_calls
-            ):
-                raise AgentError("Agent limit reached before the next tool batch.")
-
-            # Validate the entire batch before executing any of its handlers.
-            batch = [self._parse_call(call) for call in calls]
-            for call_id, _, _ in batch:
-                if call_id in used_ids:
-                    raise AgentError("The model repeated a tool call ID.")
-                used_ids.add(call_id)
-            event["tool_calls"] = len(used_ids)
-            conversation.append(assistant)
-            for call_id, name, arguments in batch:
-                conversation.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": self._run_tool(name, arguments),
-                    }
-                )
-        raise AgentError("Agent step limit reached.")
+    def call_tool(self, call, native_names, handlers, allowance):
+        name = call["function"]["name"]
+        started = time()
+        error = None
+        try:
+            arguments = json.loads(call["function"]["arguments"])
+            if not isinstance(arguments, dict):
+                raise ValueError("Аргументы должны быть объектом.")
+            if name in handlers:
+                client, remote_name = handlers[name]
+                result = client.request("tools/call", {"name": remote_name, "arguments": arguments})
+            elif name in native_names:
+                result = self.native.call(name, arguments)
+            else:
+                raise ValueError("Неизвестный инструмент.")
+        except (OSError, ValueError, KeyError, TypeError, SubprocessError) as exc:
+            error = type(exc).__name__
+            result = {"error": str(exc)}
+        self.record("tool", started, tool=name, error=error)
+        content = self.encode_tool_result(result, allowance)
+        return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
     @staticmethod
-    def _parse_call(call: Any) -> tuple[str, str, str]:
-        if isinstance(call, dict) and call.get("type") == "function":
-            call_id = call.get("id")
-            function = call.get("function")
-            if isinstance(call_id, str) and call_id and isinstance(function, dict):
-                name = function.get("name")
-                arguments = function.get("arguments")
-                if isinstance(name, str) and isinstance(arguments, str):
-                    return call_id, name, arguments
-        raise AgentError("The model returned a malformed tool call.")
-
-    def _run_tool(self, name: str, arguments: str) -> str:
-        tool = self._tools.get(name)
-        with observe("tool.call") as event:
-            if tool is None:
-                event["error.type"] = "unknown_tool"
-                return '{"error": "unknown_tool"}'
-            event["tool.name"] = tool.name
-            try:
-                parsed = json.loads(arguments)
-            except (ValueError, RecursionError):
-                parsed = None
-            if not isinstance(parsed, dict):
-                event["error.type"] = "invalid_arguments"
-                return '{"error": "invalid_arguments"}'
-            try:
-                return json.dumps(
-                    {"result": tool.handler(parsed)},
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-            except Exception:  # noqa: BLE001 - tool failures are returned to the model.
-                event["error.type"] = "tool_failed"
-                return '{"error": "tool_failed"}'
+    def encode_tool_result(result, allowance):
+        content = json.dumps(result, ensure_ascii=False)
+        if len(content.encode("utf-8")) <= allowance:
+            return content
+        # Keep the tool message parseable even when its content exceeds the budget.
+        low, high = 0, min(len(content), allowance)
+        while low < high:
+            middle = (low + high + 1) // 2
+            preview = json.dumps({"truncated": True, "preview": content[:middle]}, ensure_ascii=False)
+            if len(preview.encode("utf-8")) <= allowance:
+                low = middle
+            else:
+                high = middle - 1
+        return json.dumps({"truncated": True, "preview": content[:low]}, ensure_ascii=False)

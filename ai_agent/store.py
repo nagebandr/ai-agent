@@ -1,0 +1,181 @@
+"""Shared task queue, conversation state and local vector retrieval."""
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from math import sqrt
+from pathlib import Path
+from uuid import uuid4
+
+MAX_PROMPT_LENGTH = 16000
+
+
+def vector(text: str) -> dict[str, float]:
+    counts = Counter(
+        hashlib.blake2s(word.encode(), digest_size=4).hexdigest()
+        for word in re.findall(r"\w+", text.casefold())
+    )
+    norm = sqrt(sum(value * value for value in counts.values()))
+    return {key: count / norm for key, count in counts.items()}
+
+
+class Store:
+    def __init__(self, root: Path):
+        state_home = Path(os.environ.get("AI_AGENT_STATE_DIR", Path.home() / ".ai-agent"))
+        workspace_id = hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()[:24]
+        self.directory = state_home.resolve() / workspace_id
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.db = self.directory / "state.sqlite"
+        self.worker = self.directory / "worker.sqlite"
+        with closing(self.open()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY, cwd TEXT NOT NULL, prompt TEXT NOT NULL,
+                    source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                    answer TEXT, trace TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chats (
+                    id INTEGER PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS state (
+                    id INTEGER PRIMARY KEY, history TEXT NOT NULL, summary TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memory (
+                    job INTEGER PRIMARY KEY, text TEXT NOT NULL, vector TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY, trace TEXT NOT NULL, data TEXT NOT NULL
+                );
+            """)
+            db.execute("BEGIN IMMEDIATE")
+            # Existing conversations belong to the first chat.
+            db.execute("INSERT OR IGNORE INTO chats (id) VALUES (1)")
+            for table in ("jobs", "memory"):
+                columns = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
+                if "chat_id" not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 1")
+            db.execute("CREATE INDEX IF NOT EXISTS memory_chat ON memory (chat_id)")
+
+    def open(self, path=None):
+        db = sqlite3.connect(path or self.db, timeout=10)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def new_chat(self) -> int:
+        with closing(self.open()) as db, db:
+            return db.execute("INSERT INTO chats DEFAULT VALUES").lastrowid
+
+    def submit(self, cwd, prompt: str, source: str) -> int:
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_LENGTH:
+            raise ValueError(f"Введите сообщение длиной от 1 до {MAX_PROMPT_LENGTH} символов.")
+        with closing(self.open()) as db, db:
+            return db.execute(
+                """
+                INSERT INTO jobs (cwd, prompt, source, trace, chat_id)
+                VALUES (?, ?, ?, ?, (SELECT max(id) FROM chats))
+                """,
+                (cwd, prompt, source, uuid4().hex),
+            ).lastrowid
+
+    def get(self, job: int):
+        with closing(self.open()) as db:
+            row = db.execute(
+                "SELECT id, status, answer FROM jobs WHERE id = ?", (job,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def conversation(self, prompt: str, chat_id: int):
+        query = vector(prompt)
+        with closing(self.open()) as db:
+            state = db.execute(
+                "SELECT history, summary FROM state WHERE id = ?", (chat_id,)
+            ).fetchone()
+            candidates = []
+            for row in db.execute(
+                "SELECT job, text, vector FROM memory WHERE chat_id = ?", (chat_id,)
+            ):
+                score = sum(
+                    query.get(key, 0) * value for key, value in json.loads(row["vector"]).items()
+                )
+                if score:
+                    candidates.append((score, row["job"], row["text"]))
+        memory = "\n\n".join(item[2][:500] for item in sorted(candidates, reverse=True)[:3])
+        return (
+            json.loads(state["history"]) if state else [], memory,
+            state["summary"] if state else "",
+        )
+
+    def record(self, trace: str, event: dict):
+        with closing(self.open()) as db, db:
+            db.execute("INSERT INTO events (trace, data) VALUES (?, ?)", (trace, json.dumps(event)))
+        with (self.directory / "events.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"trace_id": trace, **event}, ensure_ascii=False) + "\n")
+
+    def usage(self):
+        with closing(self.open()) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT json_extract(data, '$.model') AS model,
+                       count(*) AS calls,
+                       sum(coalesce(json_extract(data, '$.usage.prompt_tokens'), 0)) AS prompt_tokens,
+                       sum(coalesce(json_extract(data, '$.usage.completion_tokens'), 0)) AS completion_tokens,
+                       sum(coalesce(json_extract(data, '$.usage.total_tokens'), 0)) AS total_tokens
+                FROM events WHERE json_extract(data, '$.kind') = 'llm'
+                  AND json_extract(data, '$.error') IS NULL
+                GROUP BY model
+            """)]
+
+    def drain(self, run, until=None):
+        # A separate SQLite write lock serializes workers without blocking submissions.
+        with closing(self.open(self.worker)) as lock:
+            lock.execute("PRAGMA busy_timeout = 100")
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    return
+                raise
+            with closing(self.open()) as db:
+                with db:
+                    db.execute(
+                        "UPDATE jobs SET status = 'failed', answer = ? WHERE status = 'running'",
+                        ("Выполнение было прервано.",),
+                    )
+                while True:
+                    row = db.execute(
+                        "SELECT * FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1"
+                    ).fetchone()
+                    if row is None or (until is not None and row["id"] > until):
+                        return
+                    job = row["id"]
+                    chat_id = row["chat_id"]
+                    with db:
+                        db.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job,))
+                    try:
+                        history, memory, summary = self.conversation(row["prompt"], chat_id)
+                        answer, history, summary = run(row, history, memory, summary)
+                    except Exception as exc:
+                        with db:
+                            db.execute(
+                                "UPDATE jobs SET status = 'failed', answer = ? WHERE id = ?",
+                                (str(exc), job),
+                            )
+                        continue
+                    history += [
+                        {"role": "user", "content": row["prompt"]},
+                        {"role": "assistant", "content": answer},
+                    ]
+                    document = row["prompt"] + "\n" + answer
+                    with db:
+                        db.execute("UPDATE jobs SET status = 'done', answer = ? WHERE id = ?", (answer, job))
+                        db.execute(
+                            "INSERT OR REPLACE INTO state (id, history, summary) VALUES (?, ?, ?)",
+                            (chat_id, json.dumps(history), summary),
+                        )
+                        db.execute(
+                            "INSERT INTO memory (job, text, vector, chat_id) VALUES (?, ?, ?, ?)",
+                            (job, document, json.dumps(vector(document)), chat_id),
+                        )
