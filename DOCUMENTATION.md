@@ -78,6 +78,24 @@ docker pull mcr.microsoft.com/powershell:7.4-ubuntu-22.04
 }
 ```
 
+Опциональные аргументы:
+- network - доступ к интернету (по умолчанию `False`)
+- env - переменные среды
+
+Пример:
+```json
+{
+  "mcpServers": {
+    "github": {
+      "image": "my-github-mcp:latest",
+      "network": true,
+      "env": {
+        "GITHUB_TOKEN": "ghp_personal_access_token"
+      }
+    }
+  }
+}
+
 Чтобы включить MCP вместе с shell, запустите веб-сервер так.
 
 ```sh

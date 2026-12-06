@@ -65,11 +65,26 @@ def server(config: dict):
     arguments = config.get("args", [])
     if not isinstance(arguments, list) or not all(isinstance(arg, str) for arg in arguments):
         raise ValueError("Аргументы MCP должны быть массивом строк.")
+    network = config.get("network", False)
+    if network is False:
+        network_arg = "none"
+    elif network is True:
+        network_arg = "bridge"
+    elif isinstance(network, str) and network in {"bridge"}:
+        network_arg = network
+    else:
+        raise ValueError("Некорректный режим сети MCP.")
+    env_vars = config.get("env", {})
+    if not isinstance(env_vars, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env_vars.items()):
+        raise ValueError("Переменные окружения MCP должны быть словарем строк.")
+    env_args = []
+    for key, value in env_vars.items():
+        env_args.extend(["-e", f"{key}={value}"])
     process = subprocess.Popen(
-        ["docker", "run", "--rm", "-i", "--name", name, "--network", "none",
+        ["docker", "run", "--rm", "-i", "--name", name, "--network", network_arg,
          "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
          "--memory", "512m", "--cpus", "1", "--pids-limit", "128",
-         image, *arguments],
+         *env_args, image, *arguments],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
     )
     try:
