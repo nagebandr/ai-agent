@@ -59,6 +59,7 @@ class Store:
                 if "chat_id" not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 1")
             db.execute("CREATE INDEX IF NOT EXISTS memory_chat ON memory (chat_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_chat ON jobs (chat_id)")
 
     def open(self, path=None):
         db = sqlite3.connect(path or self.db, timeout=10)
@@ -69,17 +70,40 @@ class Store:
         with closing(self.open()) as db, db:
             return db.execute("INSERT INTO chats DEFAULT VALUES").lastrowid
 
-    def submit(self, cwd, prompt: str, source: str) -> int:
+    def list_chats(self):
+        with closing(self.open()) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT chats.id, (
+                    SELECT substr(prompt, 1, 80) FROM jobs
+                    WHERE chat_id = chats.id ORDER BY id LIMIT 1
+                ) AS title
+                FROM chats ORDER BY chats.id DESC
+            """)]
+
+    def chat_jobs(self, chat_id: int):
+        with closing(self.open()) as db:
+            if not db.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone():
+                return None
+            return [dict(row) for row in db.execute("""
+                SELECT id, prompt, status, answer FROM jobs
+                WHERE chat_id = ? ORDER BY id DESC
+            """, (chat_id,))]
+
+    def submit(self, cwd, prompt: str, source: str, chat_id: int | None = None) -> int:
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_LENGTH:
             raise ValueError(f"Введите сообщение длиной от 1 до {MAX_PROMPT_LENGTH} символов.")
         with closing(self.open()) as db, db:
-            return db.execute(
+            job = db.execute(
                 """
                 INSERT INTO jobs (cwd, prompt, source, trace, chat_id)
-                VALUES (?, ?, ?, ?, (SELECT max(id) FROM chats))
+                SELECT ?, ?, ?, ?, id FROM chats
+                WHERE id = coalesce(?, (SELECT max(id) FROM chats))
                 """,
-                (cwd, prompt, source, uuid4().hex),
-            ).lastrowid
+                (cwd, prompt, source, uuid4().hex, chat_id),
+            )
+            if not job.rowcount:
+                raise ValueError("Чат не найден.")
+            return job.lastrowid
 
     def get(self, job: int):
         with closing(self.open()) as db:
