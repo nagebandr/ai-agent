@@ -7,10 +7,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from ai_agent import web_skill
-from ai_agent.agent import Agent
-from ai_agent.instructions import Instructions
-from ai_agent.native import NativeTools
+from ai_agent.tools import web_skill
+from ai_agent.core.agent import Agent
+from ai_agent.core.instructions import Instructions
+from ai_agent.tools.native import NativeTools
 
 
 SEARCH_HTML = b"""<div class="result">

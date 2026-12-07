@@ -9,12 +9,13 @@ from shutil import copy2, copytree
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from ai_agent import web
-from ai_agent.agenda import Agenda
-from ai_agent.agent import Agent
-from ai_agent.instructions import Instructions
-from ai_agent.native import NativeTools
-from ai_agent.store import Store
+from ai_agent.interfaces import web
+from ai_agent.tools.agenda import Agenda
+from ai_agent.core.agent import Agent
+from ai_agent.core.generation import DEFAULT_CONTEXT_WINDOW
+from ai_agent.core.instructions import Instructions
+from ai_agent.tools.native import NativeTools
+from ai_agent.core.store import Store
 
 
 class TestAgenda(unittest.TestCase):
@@ -57,7 +58,7 @@ class TestAgenda(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.agenda.reminder_create("Прошлое", at="2000-01-01T12:00:00Z")
 
-    @patch("ai_agent.agenda.datetime", wraps=datetime)
+    @patch("ai_agent.tools.agenda.datetime", wraps=datetime)
     def test_reminder_becomes_due_survives_restart_and_can_be_read(self, clock):
         clock.now.return_value = datetime(2026, 12, 6, 12, tzinfo=UTC)
         event = self.agenda.reminder_create("Проверить отчёт", in_seconds=60)
@@ -109,13 +110,13 @@ class TestAgenda(unittest.TestCase):
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]}, {}
 
-        answer, _, _ = Agent(Gateway(), native, None, 4096, Mock()).run("Добавь записи", [], "", "")
+        answer, _, _ = Agent(Gateway(), native, None, DEFAULT_CONTEXT_WINDOW, Mock()).run("Добавь записи", [], "", "")
         self.assertEqual(answer, "Записано")
         self.assertEqual(results[1]["title"], "Встреча")
         self.assertEqual(results[3]["status"], "scheduled")
         self.assertEqual(self.agenda.reminder_list()["items"][0]["text"], "Проверить отчёт")
 
-    @patch("ai_agent.agenda.datetime", wraps=datetime)
+    @patch("ai_agent.tools.agenda.datetime", wraps=datetime)
     def test_web_calendar_and_reminder_routes(self, clock):
         clock.now.return_value = datetime(2026, 12, 6, 12, tzinfo=UTC)
         event = self.agenda.calendar_create("Встреча", "2026-12-06T13:00:00Z", "2026-12-06T14:00:00Z")
@@ -152,7 +153,20 @@ class TestAgenda(unittest.TestCase):
 
             def serve_forever(server):
                 handler = server.handler
-                self.assertEqual(request(handler, "/agenda.js")[0], 200)
+                code, page, _ = request(handler, "/")
+                self.assertEqual(code, 200)
+                self.assertNotIn("__CONTEXT_WINDOW__", page)
+                for asset, mime in (
+                    ("/chat.css", "text/css"),
+                    ("/chat.js", "text/javascript"),
+                    ("/agenda.js", "text/javascript"),
+                    ("/logo.png", "image/png"),
+                    ("/Putin.png", "image/png"),
+                ):
+                    code, body, content_type = request(handler, asset)
+                    self.assertEqual(code, 200)
+                    self.assertTrue(body)
+                    self.assertEqual(content_type.split(";")[0], mime)
                 self.assertEqual(request(handler, "/agenda/calendar")[1]["items"], [event])
                 self.assertEqual(request(handler, "/agenda/calendar?offset=bad")[0], 400)
                 self.assertEqual(request(handler, "/agenda/reminders?due=1")[1]["items"][0]["id"], reminder["id"])

@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+from datetime import datetime
 from pathlib import Path
 
 import yaml
@@ -117,6 +118,8 @@ class Instructions:
     def system(self, directory: Path, skills: dict[str, tuple[str, Path]]) -> str:
         sections = [
             "## Основной системный промпт\n" + self.read_system_prompt(),
+            f"Текущая дата по часам сервера: {datetime.now().astimezone():%Y-%m-%d (%z)}. "
+            "Используй её для относительных дат, если инструмент не сообщает дату в нужном часовом поясе.",
             "## Дополнительные инструкции\n" + PROMPT_PRIORITY + "\n" + TOOL_GUIDANCE,
         ]
         owner_notes = self.read_if_present(self.root / "SYSTEM.md")

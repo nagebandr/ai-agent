@@ -7,10 +7,10 @@ from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 
-from ai_agent import jra_skill
-from ai_agent.agent import Agent
-from ai_agent.instructions import Instructions
-from ai_agent.native import NativeTools
+from ai_agent.tools import jra_skill
+from ai_agent.core.agent import Agent
+from ai_agent.core.instructions import Instructions
+from ai_agent.tools.native import NativeTools
 
 
 SCHEDULE = """<li id="Nov"><table>

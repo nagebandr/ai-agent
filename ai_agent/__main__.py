@@ -4,16 +4,16 @@ from os import environ
 from pathlib import Path
 from time import sleep, time
 
-from .agenda import Agenda
-from .agent import Agent
-from .gateway import GatewayClient
-from .generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
-from .instructions import Instructions
-from .native import NativeTools
-from .store import Store
-from .telegram import TelegramBot, TelegramClient
-from .telemetry import Trace
-from .web import serve
+from .core.agent import Agent
+from .core.gateway import GatewayClient
+from .core.generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
+from .core.instructions import Instructions
+from .core.store import Store
+from .core.telemetry import Trace
+from .interfaces.telegram import TelegramBot, TelegramClient
+from .interfaces.web import serve
+from .tools.agenda import Agenda
+from .tools.native import NativeTools
 
 
 def main() -> None:
@@ -86,7 +86,7 @@ def main() -> None:
     relative_cwd = cwd.relative_to(root).as_posix()
     gateway = GatewayClient(
         url=environ.get("AI_AGENT_GATEWAY_URL", "http://127.0.0.1:4000/v1"),
-        model=environ.get("AI_AGENT_MODEL", "gigachat-lightning"),
+        model=environ.get("AI_AGENT_MODEL", "qwen3-14b-abliterated"),
         api_key=environ.get("AI_AGENT_GATEWAY_KEY"),
     )
 
@@ -140,7 +140,7 @@ def main() -> None:
         elif args.usage:
             print(json.dumps(store.usage(), ensure_ascii=False, indent=2))
         elif args.web:
-            serve(store, run, relative_cwd, args.port)
+            serve(store, run, relative_cwd, args.port, args.context_window)
         elif args.telegram:
             owner = environ.get("AI_AGENT_TELEGRAM_OWNER_ID", "")
             if not owner.isascii() or not owner.isdecimal():

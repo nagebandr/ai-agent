@@ -1,8 +1,8 @@
 import unittest
 from types import SimpleNamespace
 
-from ai_agent.agent import SUMMARY_PROMPT, Agent
-from ai_agent.generation import COMPACTION_MAX_TOKENS, estimate
+from ai_agent.core.agent import SUMMARY_PROMPT, Agent
+from ai_agent.core.generation import COMPACTION_MAX_TOKENS, estimate
 
 
 class Gateway:

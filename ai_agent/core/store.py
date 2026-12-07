@@ -88,6 +88,7 @@ class Store:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 1")
             db.execute("CREATE INDEX IF NOT EXISTS memory_chat ON memory (chat_id)")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_chat ON jobs (chat_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS events_trace ON events (trace)")
 
     def open(self, path=None):
         db = sqlite3.connect(path or self.db, timeout=10)
@@ -112,14 +113,17 @@ class Store:
                 FROM chats ORDER BY chats.id DESC
             """)]
 
-    def chat_jobs(self, chat_id: int):
+    def chat_jobs(self, chat_id: int, *, activity=False):
         with closing(self.open()) as db:
             if not db.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone():
                 return None
-            return [dict(row) for row in db.execute("""
+            rows = [dict(row) for row in db.execute("""
                 SELECT id, prompt, status, answer FROM jobs
                 WHERE chat_id = ? ORDER BY id DESC
             """, (chat_id,))]
+            if activity:
+                self.add_activity(db, rows)
+            return rows
 
     def submit(self, cwd, prompt: str, source: str, chat_id: int | None = None) -> int:
         with closing(self.open()) as db, db:
@@ -188,12 +192,42 @@ class Store:
                 (sent_chars, done, stream, update_id),
             )
 
-    def get(self, job: int):
+    def get(self, job: int, *, activity=False):
         with closing(self.open()) as db:
             row = db.execute(
                 "SELECT id, status, answer FROM jobs WHERE id = ?", (job,)
             ).fetchone()
-            return dict(row) if row else None
+            if row is None:
+                return None
+            result = dict(row)
+            if activity:
+                self.add_activity(db, [result])
+            return result
+
+    @staticmethod
+    def add_activity(db, rows):
+        by_id = {row["id"]: row for row in rows}
+        for row in db.execute("""
+            SELECT jobs.id, events.data FROM json_each(?) AS selected
+            JOIN jobs ON jobs.id = selected.value
+            JOIN events ON events.trace = jobs.trace
+            ORDER BY events.id
+        """, (json.dumps(list(by_id)),)):
+            job = by_id[row["id"]]
+            event = json.loads(row["data"])
+            if event.get("kind") == "llm" and event.get("window") and not event.get("compaction"):
+                usage = event.get("usage", {})
+                if isinstance(usage.get("total_tokens"), int):
+                    job["context"] = {
+                        "window": event["window"],
+                        "used": usage["total_tokens"],
+                        "estimated": bool(usage.get("estimated")),
+                    }
+            elif event.get("kind") == "tool" and event.get("skill"):
+                field = "failed_skills" if event.get("error") else "skills"
+                skills = job.setdefault(field, [])
+                if event["skill"] not in skills:
+                    skills.append(event["skill"])
 
     def conversation(self, prompt: str, chat_id: int):
         query = vector(prompt)

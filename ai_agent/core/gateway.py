@@ -56,10 +56,3 @@ class GatewayClient:
             raise GatewayError(f"Ошибка соединения с {self.url}: {error}") from error
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise GatewayError("Проверьте адрес шлюза и формат его ответа.") from error
-
-    def complete(self, prompt: str, *, max_tokens: int | None = None) -> str:
-        message, _ = self.chat([{"role": "user", "content": prompt}], max_tokens=max_tokens)
-        content = message["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise GatewayError("Модель вернула пустой текстовый ответ.")
-        return content

@@ -7,7 +7,7 @@ from time import time
 
 from .gateway import GatewayError
 from .generation import COMPACTION_MAX_TOKENS, GenerationLimits, estimate
-from .mcp import connect
+from ..tools.mcp import connect
 
 MAX_STEPS = 12
 MAX_TOOLS_PER_STEP = 8
@@ -29,7 +29,7 @@ class Agent:
         self.budget = budget
         self.spent = spent
 
-    def chat(self, messages, tools=None, *, max_tokens=None):
+    def chat(self, messages, tools=None, *, max_tokens=None, compaction=False):
         estimated = estimate([messages, tools])
         if estimated > self.limits.input_limit(max_tokens or 0):
             raise GatewayError("Запрос превышает окно контекста с учётом лимита ответа.")
@@ -57,6 +57,7 @@ class Agent:
             self.record(
                 "llm", started, model=self.gateway.model,
                 max_tokens=max_tokens, usage=usage, error=error,
+                window=self.limits.window, compaction=compaction,
             )
 
     def prepare_context(self, history, memory, summary, history_limit):
@@ -103,10 +104,16 @@ class Agent:
                     high = middle - 1
             if low == start:
                 raise GatewayError("В окне контекста нет места для сжатия истории.")
-            compacted = self.chat(messages(low), max_tokens=COMPACTION_MAX_TOKENS).get("content")
-            if not isinstance(compacted, str) or not compacted.strip():
-                raise GatewayError("Модель вернула пустое резюме диалога.")
-            summary = compacted.encode()[:summary_bytes].decode("utf-8", "ignore")
+            compacted = self.chat(
+                messages(low), max_tokens=COMPACTION_MAX_TOKENS, compaction=True
+            ).get("content")
+            if isinstance(compacted, str) and compacted.strip():
+                summary = compacted.encode()[:summary_bytes].decode("utf-8", "ignore")
+            else:
+                # Keep a short excerpt when reasoning consumes the summary's output budget.
+                previous = summary.encode()[:summary_bytes // 2].decode("utf-8", "ignore")
+                excerpt = source[start:low].encode()[-summary_bytes // 2 + 1:].decode("utf-8", "ignore")
+                summary = (previous + "\n" + excerpt).strip()
             start = low
         return summary
 
@@ -126,7 +133,7 @@ class Agent:
             if fixed >= limit:
                 raise GatewayError("Инструкции, инструменты и запрос превышают окно контекста.")
             context, summary = self.prepare_context(
-                history, memory, summary, (limit - fixed) // 2
+                history, memory, summary, limit - fixed
             )
 
             visible_history = history.copy()
@@ -155,6 +162,8 @@ class Agent:
                 if not calls:
                     answer = message["content"]
                     if isinstance(answer, str) and answer.strip():
+                        if truncated:
+                            answer += "\n\n[Ответ достиг лимита генерации.]"
                         return answer, history, summary
                     raise GatewayError("Модель вернула пустой текстовый ответ.")
                 if len(calls) > MAX_TOOLS_PER_STEP:
@@ -173,6 +182,7 @@ class Agent:
         name = call["function"]["name"]
         started = time()
         error = None
+        skill = None
         try:
             arguments = json.loads(call["function"]["arguments"])
             if not isinstance(arguments, dict):
@@ -181,13 +191,14 @@ class Agent:
                 client, remote_name = handlers[name]
                 result = client.request("tools/call", {"name": remote_name, "arguments": arguments})
             elif name in native_names:
+                skill = self.native.skill_for_tool(name, arguments)
                 result = self.native.call(name, arguments)
             else:
                 raise ValueError("Неизвестный инструмент.")
         except (OSError, ValueError, KeyError, TypeError, SubprocessError) as exc:
             error = type(exc).__name__
             result = {"error": str(exc)}
-        self.record("tool", started, tool=name, error=error)
+        self.record("tool", started, tool=name, skill=skill, error=error)
         content = self.encode_tool_result(result, allowance)
         return {"role": "tool", "tool_call_id": call["id"], "content": content}
 

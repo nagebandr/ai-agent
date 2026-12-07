@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import jra_skill, web_skill
-from .instructions import PROMPT_FILENAME, Instructions
+from ..core.instructions import PROMPT_FILENAME, Instructions
 from .uk_rf import CriminalCode
 
 
@@ -81,7 +81,8 @@ JRA_TOOLS = [
 WEB_SKILL = "web-search"
 WEB_TOOLS = [
     tool("search_web", "Search the public web and return links with snippets.", {
-        "query": STRING, "region": STRING, "backend": STRING,
+        "query": STRING, "region": STRING,
+        "backend": {"type": "string", "description": "Omit or use auto unless DDGS is installed."},
         "timelimit": {"type": "string", "enum": list(web_skill.TIME_LIMITS)},
         "max_results": {"type": "integer", "minimum": 1, "maximum": 8},
         "page": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -144,6 +145,19 @@ class NativeTools:
         if isinstance(result, dict):
             return result
         return {"path": target.relative_to(self.root).as_posix(), "events": len(races)}
+
+    def skill_for_tool(self, name, arguments):
+        if name == "load_skill":
+            skill = arguments.get("name")
+            return skill if isinstance(skill, str) and skill in self.skills else None
+        if name in self.agenda_tools:
+            return name
+        for skill, definitions in (
+            (UK_RF_SKILL, UK_RF_TOOLS), (JRA_SKILL, JRA_TOOLS), (WEB_SKILL, WEB_TOOLS),
+        ):
+            if any(item["function"]["name"] == name for item in definitions):
+                return skill
+        return None
 
     def load_skill(self, name: str) -> dict:
         _, path = self.skills[name]
