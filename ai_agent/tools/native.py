@@ -81,7 +81,8 @@ JRA_TOOLS = [
 WEB_SKILL = "web-search"
 WEB_TOOLS = [
     tool("search_web", "Search the public web and return links with snippets.", {
-        "query": STRING, "region": STRING,
+        "query": STRING,
+        "region": {"type": "string", "description": "Search region, e.g. ru-ru or us-en. Defaults to ru-ru."},
         "backend": {"type": "string", "description": "Omit or use auto unless DDGS is installed."},
         "timelimit": {"type": "string", "enum": list(web_skill.TIME_LIMITS)},
         "max_results": {"type": "integer", "minimum": 1, "maximum": 8},
@@ -289,7 +290,7 @@ class NativeTools:
             output.seek(0)
             return {"exit_code": result.returncode, "output": output.read(4000).decode("utf-8", "replace")}
 
-    def call(self, name: str, arguments: dict):
+    def call(self, name: str, arguments: dict, *, search_diagnostics=None):
         if name == "load_skill":
             return self.load_skill(**arguments)
         if name in self.agenda_tools:
@@ -302,7 +303,7 @@ class NativeTools:
             return getattr(self.agenda, f"{prefix}_{action}")(**fields)
         if WEB_SKILL in self.skills:
             if name == "search_web":
-                return web_skill.search_web(**arguments)
+                return web_skill.search_web(**arguments, diagnostics=search_diagnostics)
             if name == "fetch_page_content":
                 return web_skill.fetch_page_content(**arguments)
         if YANDEX_HOME_SKILL in self.skills:

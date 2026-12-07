@@ -63,6 +63,51 @@ class WebSkillTests(unittest.TestCase):
         self.assertEqual(replies[1]["content"], "# Example")
         self.assertEqual(replies[1]["next_offset"], 9)
 
+    def test_agent_logs_search_validation_and_http_attempt_without_query(self):
+        root = Path(__file__).resolve().parents[1]
+        native = NativeTools(Instructions(root, None), root, None, "sh")
+        record = Mock()
+        agent = Agent(None, native, None, 4096, record)
+        query = "private query"
+
+        def call(**settings):
+            agent.call_tool({
+                "id": "search", "function": {
+                    "name": "search_web", "arguments": json.dumps({"query": query, **settings}),
+                },
+            }, {"search_web"}, {}, 500)
+            fields = record.call_args.kwargs
+            self.assertNotIn(query, json.dumps(fields))
+            return fields["search"]
+
+        invalid = call(region="Japan")
+        self.assertEqual(invalid["parameters"]["region"], "Japan")
+        self.assertEqual(invalid["attempts"], [])
+        self.assertIn("Регион", invalid["error_detail"])
+
+        with (
+            patch.dict("sys.modules", {"ddgs": None}),
+            patch.object(web_skill, "_read_page", side_effect=web_skill.PageStatusError(202)),
+        ):
+            failed = call()
+        self.assertEqual(failed["query_length"], len(query))
+        self.assertEqual(failed["attempts"][0]["route"], "duckduckgo")
+        self.assertEqual(failed["attempts"][0]["http_status"], 202)
+
+    def test_search_normalizes_russian_region_before_calling_provider(self):
+        ddgs = Mock(return_value=Mock(text=Mock(return_value=[{"href": "https://example.org/"}])))
+        with patch.dict("sys.modules", {
+            "ddgs": SimpleNamespace(DDGS=ddgs),
+            "ddgs.exceptions": SimpleNamespace(DDGSException=RuntimeError),
+        }):
+            for region in ("ru", "ru-RU", " RU_RU "):
+                with self.subTest(region=region):
+                    diagnostics = {}
+                    self.assertTrue(web_skill.search_web("example", region=region, diagnostics=diagnostics))
+                    self.assertEqual(ddgs.return_value.text.call_args.kwargs["region"], "ru-ru")
+                    self.assertEqual(diagnostics["parameters"]["region"], region)
+                    self.assertEqual(diagnostics["effective_region"], "ru-ru")
+
     def test_ddgs_gets_search_parameters(self):
         ddgs = Mock(return_value=Mock(text=Mock(return_value=[
             {"title": "Example", "body": "Example snippet", "href": "https://example.org/"},

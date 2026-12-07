@@ -8,6 +8,7 @@ from time import time
 from .gateway import GatewayError
 from .generation import COMPACTION_MAX_TOKENS, GenerationLimits, estimate
 from ..tools.mcp import connect
+from ..tools.web_skill import SearchInputError
 
 MAX_STEPS = 12
 MAX_TOOLS_PER_STEP = 8
@@ -183,6 +184,8 @@ class Agent:
         started = time()
         error = None
         skill = None
+        is_native_search = name == "search_web" and name in native_names and name not in handlers
+        search_diagnostics = {} if is_native_search else None
         try:
             arguments = json.loads(call["function"]["arguments"])
             if not isinstance(arguments, dict):
@@ -192,15 +195,24 @@ class Agent:
                 result = client.request("tools/call", {"name": remote_name, "arguments": arguments})
             elif name in native_names:
                 skill = self.native.skill_for_tool(name, arguments)
-                result = self.native.call(name, arguments)
+                if search_diagnostics is None:
+                    result = self.native.call(name, arguments)
+                else:
+                    result = self.native.call(name, arguments, search_diagnostics=search_diagnostics)
             else:
                 raise ValueError("Неизвестный инструмент.")
         except (OSError, ValueError, KeyError, TypeError, SubprocessError) as exc:
             error = type(exc).__name__
             result = {"error": str(exc)}
+            if search_diagnostics is not None and isinstance(exc, (SearchInputError, json.JSONDecodeError)):
+                search_diagnostics["error_detail"] = str(exc)
         fields = {"tool": name, "skill": skill, "error": error}
         if skill == "yandex-smart-home" and error == "ValueError":
             fields["error_detail"] = result["error"]
+        if search_diagnostics is not None:
+            if error and not search_diagnostics.get("attempts"):
+                search_diagnostics.setdefault("error_detail", "Вызов остановлен до обращения к поисковику.")
+            fields["search"] = search_diagnostics
         self.record("tool", started, **fields)
         content = self.encode_tool_result(result, allowance)
         return {"role": "tool", "tool_call_id": call["id"], "content": content}

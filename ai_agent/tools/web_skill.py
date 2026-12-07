@@ -133,20 +133,62 @@ def _duckduckgo(query, region, timelimit, safesearch, max_results, page):
     return results
 
 
+class SearchInputError(ValueError):
+    """The search settings were rejected before calling a provider."""
+
+
+def _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results, page):
+    attempt = {"engine": "html", "route": "duckduckgo"}
+    attempts.append(attempt)
+    try:
+        rows = _duckduckgo(query, region, timelimit, safesearch, max_results, page)
+    except (OSError, ValueError) as error:
+        attempt.update(status="error", error=type(error).__name__)
+        http_error = error if isinstance(error, PageStatusError) else error.__cause__
+        if isinstance(http_error, PageStatusError):
+            attempt["http_status"] = http_error.status
+        raise
+    results = _search_results(rows, max_results)
+    attempt.update(status="ok" if results else "empty", results=len(results))
+    return results
+
+
 def search_web(query, max_results=5, backend="auto", region="ru-ru",
-               safesearch="moderate", timelimit=None, page=1):
+               safesearch="moderate", timelimit=None, page=1, *, diagnostics=None):
+    if diagnostics is None:
+        diagnostics = {}
+    settings = {
+        "backend": backend, "region": region, "safesearch": safesearch,
+        "timelimit": timelimit, "page": page, "max_results": max_results,
+    }
+    diagnostics["parameters"] = {
+        key: value if value is None or type(value) in (int, bool) or (
+            isinstance(value, str) and re.fullmatch(r"[a-zA-Z, _-]{0,80}", value)
+        ) else "<invalid>" for key, value in settings.items()
+    }
+    diagnostics["query_length"] = len(query) if isinstance(query, str) else None
+    attempts = diagnostics.setdefault("attempts", [])
     if not isinstance(query, str) or not query.strip() or len(query) > 300:
-        raise ValueError("Поисковый запрос должен содержать от 1 до 300 символов.")
+        raise SearchInputError("Поисковый запрос должен содержать от 1 до 300 символов.")
     if type(max_results) is not int or not 1 <= max_results <= 8:
-        raise ValueError("Укажите от 1 до 8 результатов.")
+        raise SearchInputError("Укажите от 1 до 8 результатов.")
     if type(page) is not int or not 1 <= page <= 10:
-        raise ValueError("Укажите страницу от 1 до 10.")
+        raise SearchInputError("Укажите страницу от 1 до 10.")
     if safesearch not in ("on", "moderate", "off") or timelimit not in (None, *TIME_LIMITS):
-        raise ValueError("Некорректный фильтр поиска.")
-    if not isinstance(region, str) or not re.fullmatch(r"[a-z]{2}-[a-z]{2}", region):
-        raise ValueError("Регион задаётся в формате ru-ru или us-en.")
+        raise SearchInputError("Некорректный фильтр поиска.")
+    if isinstance(region, str):
+        normalized_region = region.strip().lower().replace("_", "-")
+        if normalized_region == "ru":
+            normalized_region = "ru-ru"
+    else:
+        normalized_region = ""
+    if not re.fullmatch(r"[a-z]{2}-[a-z]{2}", normalized_region):
+        raise SearchInputError("Регион задаётся в формате ru-ru или us-en.")
+    if normalized_region != region:
+        diagnostics["effective_region"] = normalized_region
+    region = normalized_region
     if not isinstance(backend, str) or not re.fullmatch(r"[a-z]+(?:,[a-z]+)*", backend):
-        raise ValueError("Некорректное название поискового сервиса.")
+        raise SearchInputError("Некорректное название поискового сервиса.")
 
     query = query.strip()
     try:
@@ -154,30 +196,33 @@ def search_web(query, max_results=5, backend="auto", region="ru-ru",
         from ddgs.exceptions import DDGSException
     except ImportError:
         if backend not in ("auto", "duckduckgo"):
-            raise ValueError("Для выбора поискового сервиса установите ddgs.") from None
-        return _search_results(_duckduckgo(query, region, timelimit, safesearch, max_results, page), max_results)
+            raise SearchInputError("Для выбора поискового сервиса установите ddgs.") from None
+        return _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results, page)
 
     search = DDGS(timeout=8)
     backends = (PREFERRED_SEARCH_BACKENDS, "auto") if backend == "auto" else (backend,)
     failures = []
     for candidate in backends:
+        attempt = {"route": candidate, "engine": "ddgs"}
+        attempts.append(attempt)
         try:
             rows = search.text(query, region=region, safesearch=safesearch, timelimit=timelimit,
                                max_results=max_results, page=page, backend=candidate)
         except DDGSException as error:
+            attempt.update(status="error", error=type(error).__name__)
             failures.append(f"{candidate}: {error}")
         else:
             if results := _search_results(rows, max_results):
+                attempt.update(status="ok", results=len(results))
                 return results
+            attempt["status"] = "empty"
             failures.append(f"{candidate}: нет результатов с публичными ссылками")
 
     if backend in ("auto", "duckduckgo") and page == 1:
         try:
-            rows = _duckduckgo(query, region, timelimit, safesearch, max_results, page)
+            return _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results, page)
         except (OSError, ValueError) as error:
             failures.append(f"резервный DuckDuckGo: {error}")
-        else:
-            return _search_results(rows, max_results)
     raise ValueError("Поиск не вернул выдачу: " + "; ".join(failures))
 
 
