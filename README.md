@@ -1,6 +1,6 @@
 # Госпромпт AI
 
-![ГОСПРОМПТ — карта России в цветах триколора](./ai_agent/logo.png)
+![ГОСПРОМПТ — карта России в цветах триколора](./ai_agent/resources/web/images/logo.png)
 
 <div align="center">
   <p><strong>Персональный интеллектуальный ассистент</strong></p>
@@ -25,18 +25,22 @@
 
 | Шаг | Команда |
 | --- | --- |
-| Подготовить окружение | `python3 -m venv .venv` |
-| Установить зависимости | `./.venv/bin/python -m pip install -e . 'litellm[proxy]'` |
-| **Терминал 1** · запустить GigaChat | `llama-server -hf ai-sage/GigaChat3-10B-A1.8B-GGUF:Q6_K --alias gigachat-lightning --host 127.0.0.1 --port 8080 --ctx-size 4096 --jinja` |
-| **Терминал 2** · запустить шлюз | `./.venv/bin/litellm --config litellm.yaml --host 127.0.0.1 --port 4000` |
-| **Терминал 3** · открыть веб-интерфейс | `./.venv/bin/python -m ai_agent --workspace . --web` |
+| Подготовить окружение и установить зависимости | [Настройка через uv или venv](DOCUMENTATION.md#1-установить-агент-и-litellm) |
+| Скачать веса | [Скачивание GGUF в соседнюю папку `models` с проверкой SHA-256](DOCUMENTATION.md#2-скачать-qwen-и-запустить-модель-в-первом-терминале) |
+| **Терминал 1** · запустить Qwen | `../llama.cpp/build/bin/llama-server -m ../models/qwen3-14b-abliterated/Qwen3-14B-abliterated.Q4_K_M.gguf --alias qwen3-14b-abliterated --host 127.0.0.1 --port 8080 --ctx-size 32768 --parallel 1 --n-gpu-layers all --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja` |
+| **Терминал 2** · запустить шлюз | [Создайте ключ и запустите LiteLLM](DOCUMENTATION.md#3-запустить-litellm-во-втором-терминале) |
+| **Терминал 3** · открыть веб-интерфейс | [Передайте тот же ключ агенту и запустите веб](DOCUMENTATION.md#4-проверить-ответ-и-открыть-веб-в-третьем-терминале) |
 
-Веб-интерфейс доступен по адресу `http://127.0.0.1:8765`. Первый запуск модели загружает веса Q6_K. [Карточка модели](https://huggingface.co/ai-sage/GigaChat3-10B-A1.8B-GGUF)
+Веб-интерфейс доступен по адресу `http://127.0.0.1:8765`. По умолчанию используется Qwen3-14B Abliterated, GGUF Q4_K_M. [Файл модели](https://huggingface.co/mradermacher/Qwen3-14B-abliterated-GGUF/blob/main/Qwen3-14B-abliterated.Q4_K_M.gguf)
+
+При каждом запросе агент передаёт модели текущую дату по часам сервера. Под полем ввода показано заполнение окна последним запросом в выбранном чате. Счётчик включает вход и генерацию. Знак ≈ означает оценку, если шлюз не вернул расход. Ответы модели отображаются с Markdown. Под ними видны вызванные навыки и ошибки инструментов.
 
 <details>
 <summary>Командная строка, Telegram и стендовые проверки</summary>
 
 ```sh
+. ./.env.litellm
+export AI_AGENT_GATEWAY_KEY="$LITELLM_MASTER_KEY"
 ./.venv/bin/python -m ai_agent --workspace . --interactive
 ./.venv/bin/python -m ai_agent --workspace . --chats
 ./.venv/bin/python -m ai_agent --workspace . --chat 1 "Продолжи диалог"
@@ -54,44 +58,44 @@
 
 ```mermaid
 flowchart LR
-    CLI["CLI"] --> DB["SQLite<br/>очередь и память"]
-    Web["Веб"] --> DB
+    CLI["CLI"] --> DB["SQLite · очередь, история и события"]
+    Web["Веб · Markdown, контекст и навыки"] --> DB
     TG["Telegram"] --> DB
-    DB --> Agent["Ядро агента"]
-    Agent --> Proxy["LiteLLM Proxy"]
-    Proxy --> Model["Языковая модель"]
-    Agent --> Skills["Файлы и навыки"]
-    Agent --> Docker["Docker<br/>shell и MCP"]
-    Agent --> Trace["JSONL и OTLP/HTTP"]
-    Agent -->|ответ и история| DB
-    classDef client fill:#eaf2fd,stroke:#214a89,color:#142643
-    classDef core fill:#f9eeee,stroke:#a82332,color:#142643
-    class CLI,Web,TG client
-    class Agent,Proxy core
+    DB --> Worker["Воркер выбранного интерфейса"]
+    Worker --> Agent["Цикл агента"]
+    Agent --> Gateway["GatewayClient"]
+    Gateway --> Proxy["LiteLLM · 4000"]
+    Proxy --> Model["llama.cpp · Qwen3-14B · 8080"]
+    Agent --> Local["Файлы, календарь и напоминания"]
+    Agent --> Docker["Docker · shell и MCP"]
+    Agent --> Network["JRA, веб-поиск, УК РФ и умный дом"]
+    Worker -->|Итог задачи и данные чата| DB
+    Worker --> Trace["events.jsonl и опциональный OTLP"]
 ```
 
 ```mermaid
 sequenceDiagram
-    participant C as Интерфейс
+    participant C as Веб / CLI / Telegram
     participant S as SQLite
-    participant A as Агент
-    participant M as LiteLLM Proxy
+    participant A as Воркер и агент
+    participant M as LiteLLM → Qwen
     participant T as Инструмент
-    C->>S: Поставить запрос в очередь
-    S->>A: Передать запрос и историю чата
-    A->>M: Отправить контекст и схемы инструментов
-    loop Пока модель запрашивает инструмент
+    C->>S: Добавить задачу с ID чата
+    A->>S: Взять задачу и загрузить историю
+    A->>M: Передать дату, контекст и инструменты
+    loop Пока модель запрашивает инструменты
         M-->>A: tool_calls
         A->>T: Выполнить вызов
-        T-->>A: Результат
-        A->>M: Результат с tool_call_id
+        T-->>A: Вернуть результат
+        A->>S: Записать событие инструмента
+        A->>M: Передать результат с tool_call_id
     end
-    M-->>A: Итоговый ответ
-    A->>S: Сохранить ответ и обновить историю
-    S-->>C: Выдать результат
+    M-->>A: Ответ и расход токенов
+    A->>S: Сохранить статус, ответ и расход
+    C->>S: Получить итог задачи
 ```
 
-Старые реплики сжимаются через модель, а релевантные обмены отбираются векторным поиском. Системные инструкции, вложенные `AGENTS.md` и метаданные `SKILL.md` добавляются к контексту рабочей папки. [Карта модулей и правила доработки](DOCUMENTATION.md#карта-кода)
+По умолчанию окно контекста составляет 32 768 токенов, лимит одного вызова генерации — 2 048. Агент сжимает старые реплики по мере заполнения окна и подбирает относящиеся к запросу обмены из памяти. [Карта модулей и правила доработки](DOCUMENTATION.md#карта-кода)
 
 > **Санкт-Петербург · 1703.** Город основан при Петре I. В 1721 году Пётр принял императорский титул. Исторический центр Санкт-Петербурга и связанные с ним памятники внесены в Список всемирного наследия в 1990 году. [Президентская библиотека о Петербурге](https://www.prlib.ru/node/2116858), [о провозглашении Российской империи](https://www.prlib.ru/history/619684), [ЮНЕСКО](https://whc.unesco.org/en/list/540/), [Дворцовая площадь, Alexxx1979](https://commons.wikimedia.org/wiki/File:Saint_Petersburg_Palace_Square_Alexander_Column_IMG_6534_1280.jpg)
 
@@ -101,20 +105,32 @@ sequenceDiagram
 | --- | --- |
 | [Уголовный кодекс Российской Федерации](skills/uk-rf/SKILL.md) | «Найди статью УК РФ о необходимой обороне и приведи ссылку на текст». |
 | [Календарь и результаты JRA](skills/jra-racing/SKILL.md) | «Покажи ближайшие скачки JRA», «Кто вошёл в тройку Japan Cup 2025?» или «Сохрани расписание за май 2026 года в `jra-may.ics`». |
+| [Умный дом Яндекса](skills/yandex-smart-home/SKILL.md) | «Покажи устройства умного дома», «Включи лампу в спальне». |
 | [Поиск в интернете](skills/web-search/SKILL.md) | «Найди документацию Python по zoneinfo, проверь источник и дай прямую ссылку». |
 | [Встроенный календарь](skills/calendar/SKILL.md) | «Запиши в календарь встречу завтра с 15:00 до 16:00 по Москве». |
 | [Напоминания](skills/reminders/SKILL.md) | «Напомни мне через минуту проверить отчёт». |
 
+Для умного дома получите пользовательский OAuth-токен с правами `iot:view` и `iot:control`. В терминале запуска из корня проекта введите токен скрыто и запустите веб. [Получение токена](https://yandex.ru/dev/id/doc/ru/tokens/debug-token)
+
+```bash
+. ./.env.litellm
+export AI_AGENT_GATEWAY_KEY="$LITELLM_MASTER_KEY"
+read -rsp 'OAuth-токен Яндекса: ' AI_AGENT_YANDEX_HOME_TOKEN
+printf '\n'
+export AI_AGENT_YANDEX_HOME_TOKEN
+./.venv/bin/python -m ai_agent --workspace . --web
+```
+
 Навыки доступны при запуске с `--workspace .` из корня проекта. Для чтения источников нужен интернет. Проверка JRA и веб-поиска без запуска модели:
 
 ```sh
-./.venv/bin/python -m ai_agent.jra_skill schedule --year 2026 --month 5 --grade G1
-./.venv/bin/python -m ai_agent.jra_skill result --name "Japan Cup" --year 2025
-./.venv/bin/python -m ai_agent.web_skill search "site:docs.python.org zoneinfo"
-./.venv/bin/python -m ai_agent.web_skill fetch "https://docs.python.org/3/library/zoneinfo.html"
+./.venv/bin/python -m ai_agent.tools.jra_skill schedule --year 2026 --month 5 --grade G1
+./.venv/bin/python -m ai_agent.tools.jra_skill result --name "Japan Cup" --year 2025
+./.venv/bin/python -m ai_agent.tools.web_skill search "site:docs.python.org zoneinfo"
+./.venv/bin/python -m ai_agent.tools.web_skill fetch "https://docs.python.org/3/library/zoneinfo.html"
 ```
 
-Для выбора дополнительных поисковых сервисов или последующих страниц выдачи установите `ddgs` в окружение агента: `./.venv/bin/python -m pip install 'ddgs>=9,<10'`. Без него используется первая страница DuckDuckGo. [Подробнее о навыках и параметрах](DOCUMENTATION.md#сетевые-навыки)
+Для поиска через несколько провайдеров установите `ddgs` командой `uv pip install --python .venv/bin/python 'ddgs>=9,<10'`. С DDGS навык сначала пробует Brave, Yahoo и Mojeek, затем расширенный набор провайдеров. Встроенный резерв использует первую страницу HTML-поиска DuckDuckGo. [Подробнее о навыках и параметрах](DOCUMENTATION.md#сетевые-навыки)
 
 В веб-интерфейсе кнопка **Календарь** открывает события по дням и список напоминаний. Наступившее напоминание появляется над полем ввода и остаётся до отметки **Прочитано**. Можно создать событие или напоминание из CLI, веб-чата или Telegram и увидеть его в веб-интерфейсе того же workspace. [Порядок проверки](DOCUMENTATION.md#встроенный-календарь-и-напоминания)
 
@@ -133,7 +149,7 @@ pie showData
 На диаграмме указан вес критериев по заданию. Фактическое покрытие, ограничения и направления развития приведены в [документации проекта](DOCUMENTATION.md).
 
 <div align="center">
-  <img src="ai_agent/Putin.png" alt="Портрет Владимира Путина из веб-интерфейса Госпромпт AI" width="176">
+  <img src="ai_agent/resources/web/images/Putin.png" alt="Портрет Владимира Путина из веб-интерфейса Госпромпт AI" width="176">
   <br><sub>Владимир Путин. Портрет из оформления веб-интерфейса.</sub>
 </div>
 
