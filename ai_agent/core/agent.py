@@ -198,7 +198,10 @@ class Agent:
         except (OSError, ValueError, KeyError, TypeError, SubprocessError) as exc:
             error = type(exc).__name__
             result = {"error": str(exc)}
-        self.record("tool", started, tool=name, skill=skill, error=error)
+        fields = {"tool": name, "skill": skill, "error": error}
+        if skill == "yandex-smart-home" and error == "ValueError":
+            fields["error_detail"] = result["error"]
+        self.record("tool", started, **fields)
         content = self.encode_tool_result(result, allowance)
         return {"role": "tool", "tool_call_id": call["id"], "content": content}
 

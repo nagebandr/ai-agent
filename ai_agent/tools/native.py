@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from . import jra_skill, web_skill
+from . import jra_skill, web_skill, yandex_home
 from ..core.instructions import PROMPT_FILENAME, Instructions
 from .uk_rf import CriminalCode
 
@@ -93,6 +93,18 @@ WEB_TOOLS = [
     }, ["url"]),
 ]
 
+YANDEX_HOME_SKILL = "yandex-smart-home"
+YANDEX_HOME_TOOLS = [
+    tool("yandex_home_devices", "List devices in Yandex Smart Home. Continue at next_offset.", {
+        "offset": {"type": "integer", "minimum": 0},
+    }, []),
+    tool("yandex_home_set_light", "Switch a Yandex Smart Home light on or off on explicit user request.", {
+        "device_id": {"type": "string", "description": "ID returned by yandex_home_devices"},
+        "enabled": {"type": "boolean"},
+    }, ["device_id", "enabled"]),
+]
+
+
 CALENDAR_ACTIONS = ("list", "create", "update", "delete")
 REMINDER_ACTIONS = ("list", "create", "cancel")
 AGENDA_TOOLS = {
@@ -132,6 +144,8 @@ class NativeTools:
             definitions = definitions + JRA_TOOLS
         if WEB_SKILL in self.skills:
             definitions = definitions + WEB_TOOLS
+        if YANDEX_HOME_SKILL in self.skills:
+            definitions = definitions + YANDEX_HOME_TOOLS
         return definitions + list(self.agenda_tools.values())
 
     def jra_export_calendar(self, path: str, **filters):
@@ -154,6 +168,7 @@ class NativeTools:
             return name
         for skill, definitions in (
             (UK_RF_SKILL, UK_RF_TOOLS), (JRA_SKILL, JRA_TOOLS), (WEB_SKILL, WEB_TOOLS),
+            (YANDEX_HOME_SKILL, YANDEX_HOME_TOOLS),
         ):
             if any(item["function"]["name"] == name for item in definitions):
                 return skill
@@ -290,6 +305,11 @@ class NativeTools:
                 return web_skill.search_web(**arguments)
             if name == "fetch_page_content":
                 return web_skill.fetch_page_content(**arguments)
+        if YANDEX_HOME_SKILL in self.skills:
+            if name == "yandex_home_devices":
+                return yandex_home.list_devices(**arguments)
+            if name == "yandex_home_set_light":
+                return yandex_home.set_light(**arguments)
         if JRA_SKILL in self.skills:
             if name == "jra_schedule":
                 return jra_skill.schedule_page(**arguments)
