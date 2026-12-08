@@ -247,7 +247,7 @@ def get_race_results(
     pos_table = outer_pos.find("table", class_="running")
     all_running_tables = soup.find_all("table", class_="running")
     horses_table = (
-        all_running_tables[2] if len(all_running_tables) > 2 else None
+        all_running_tables[3] if len(all_running_tables) > 3 else None
     )
 
     # 1. Парсим таблицу участников (родословная, жокей, тренер, владелец, заводчик)
@@ -257,7 +257,7 @@ def get_race_results(
             cells = row.find_all(["td", "th"])
             if len(cells) < 6:
                 continue
-            horse_name = cells[1].get_text(" ", strip=True)
+            horse_name = cells[1].get_text(" ", strip=True).split("(")[0]
             sire, dam = _split_br(cells[2])
             dams_sire, dams_dam = _split_br(cells[3])
             jockey, trainer = _split_br(cells[4])
@@ -288,7 +288,8 @@ def get_race_results(
         fp = cells[0]
         bk = cells[1]
         hs = cells[2]
-        horse_name = cells[3]
+        horse_name, country_code = cells[3].split("(")
+        country_code = country_code[:-1]
         sex_age = cells[4]
         weight_kg = cells[5]
 
@@ -300,15 +301,16 @@ def get_race_results(
         win_odds = cells[-1]
 
         entry: dict[str, Any] = {
-            "fp": fp,
-            "bk": bk,
-            "hs": hs,
-            "horse": horse_name,
+            "final_position": fp,
+            "bracket": bk,
+            "horse_number": hs,
+            "horse_name": horse_name,
+            "country_code": country_code,
             "sex_age": sex_age,
             "weight_kg": weight_kg,
             "finish_time": finish_time,
             "margin": margin,
-            "win_fav": win_fav,
+            "win_odds_rank": win_fav,
             "win_odds": win_odds,
         }
 
