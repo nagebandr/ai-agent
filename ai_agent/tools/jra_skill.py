@@ -77,7 +77,8 @@ def _parse_date(date_str: str, year: int, fallback_month: int) -> date:
 
 def _parse_do_submit(href: str) -> Optional[dict[str, str]]:
     """
-    Извлекает параметры из javascript:doSubmit('2026','0104','06','01','01','11','7').
+    Извлекает параметры из команды на открытие результата.
+    Формат команды:javascript:doSubmit(sRaceY,sRaceMd,sRaceJoCd,sRaceKai,sRaceHi,sRaceNo,sDataKbn).
     Первые 2 параметра склеиваются в raceYmd, 7-й игнорируется.
     """
     match = re.search(r"doSubmit\(([^)]+)\)", href)
@@ -304,21 +305,21 @@ def get_race_results(
         win_odds = cells[-1]
 
         entry: dict[str, Any] = {
-            "final_position": fp,
-            "bracket": bk,
+            "final_placement": fp,
+            "starting_bracket": bk,
             "horse_number": hs,
             "horse_name": horse_name,
             "country_code": country_code,
-            "sex_age": sex_age,
+            "sex/age": sex_age,
             "weight_kg": weight_kg,
             "finish_time": finish_time,
-            "margin": margin,
-            "win_odds_rank": win_fav,
+            "отставание": margin,
+            "rating_by_win_odds": win_fav,
             "win_odds": win_odds,
         }
 
         if include_corners:
-            entry["corners"] = corners
+            entry["placement_on_corners"] = corners
 
         details = horse_details.get(horse_name, {})
         if details:
