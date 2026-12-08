@@ -40,6 +40,7 @@ def main() -> None:
     parser.add_argument("--mcp-config", type=Path, default=environ.get("AI_AGENT_MCP_CONFIG"))
     parser.add_argument("--docker-image", default=environ.get("AI_AGENT_DOCKER_IMAGE"))
     parser.add_argument("--shell", choices=("sh", "pwsh"), default="sh")
+    parser.add_argument("--wslg-gui", action="store_true", help="Подключить X11-дисплей WSLg к Docker shell")
     parser.add_argument(
         "--context-window", type=int,
         default=environ.get("AI_AGENT_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW),
@@ -60,6 +61,8 @@ def main() -> None:
         parser.error("Некорректный номер чата.")
     if args.docker_image and args.docker_image.startswith("-"):
         parser.error("Некорректный образ Docker.")
+    if args.wslg_gui and not args.docker_image:
+        parser.error("--wslg-gui требует --docker-image.")
 
     current = Path.cwd()
     root = args.workspace or next(
@@ -96,7 +99,8 @@ def main() -> None:
         error = None
         try:
             tools = NativeTools(
-                instructions, instructions.path(job["cwd"]), args.docker_image, args.shell, agenda=agenda,
+                instructions, instructions.path(job["cwd"]), args.docker_image, args.shell,
+                agenda=agenda, wslg_gui=args.wslg_gui,
             )
             agent = Agent(
                 gateway,

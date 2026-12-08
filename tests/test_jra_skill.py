@@ -60,9 +60,44 @@ class JRATests(unittest.TestCase):
             "name": "Japan Cup", "race_date": "2026-11-29", "include_pedigree": True,
         })
         self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["items"][0]["horse_name"], "Example Horse")
+        self.assertEqual(result["items"][0]["country_code"], "")
         self.assertEqual(result["items"][0]["jockey"], "Jockey")
         self.assertEqual(result["items"][0]["sire"], "Sire")
         self.assertNotIn("corners", result["items"][0])
+
+    def test_results_link_horse_details_with_country_suffix(self):
+        html = RESULTS.replace("Example Horse", "Example Horse (JPN)", 1).replace(
+            '<table class="running"><tr><th>Horse details',
+            '<table class="running"><tr><td>Optional table</td></tr></table>'
+            '<table class="running"><tr><th>Horse details',
+        )
+        self.http.side_effect = [
+            BeautifulSoup(SCHEDULE, "html.parser"), BeautifulSoup(html, "html.parser"),
+        ]
+        winner = self.native.call("jra_result", {"name": "Japan Cup", "year": 2026})["items"][0]
+        self.assertEqual((winner["horse_name"], winner["country_code"], winner["jockey"]),
+                         ("Example Horse", "JPN", "Jockey"))
+
+    def test_agent_logs_jra_filters_empty_results_and_validation_error(self):
+        events = []
+        agent = Agent(None, self.native, None, 4096, lambda *_, **fields: events.append(fields))
+
+        for tool, arguments in (
+            ("jra_result", {"name": "Japan Racing Cup", "year": 2026}),
+            ("jra_result", {"name": "Japan Cup", "year": 2026}),
+            ("jra_schedule", {"year": 2026, "week_of": "current"}),
+        ):
+            agent.call_tool(
+                {"id": tool, "function": {"name": tool, "arguments": json.dumps(arguments)}},
+                {tool}, {}, 800,
+            )
+        details = events[0]["jra"]
+        self.assertEqual(details["filters"], {"name": "Japan Racing Cup", "year": 2026})
+        self.assertEqual((details["status"], details["items"]), ("not_found", 0))
+        self.assertEqual(events[1]["jra"]["races"][0]["date"], "2026-11-29")
+        self.assertEqual(events[1]["jra"]["status"], "ok")
+        self.assertIn("week_of", events[2]["jra"]["error_detail"])
 
     def test_calendar_export_constrained_to_workspace(self):
         args = {"year": 2026, "month": 11, "path": "races.ics"}
@@ -83,7 +118,7 @@ class JRATests(unittest.TestCase):
             def chat(_, messages, tools, *, max_tokens):
                 if messages[-1]["role"] == "tool":
                     result = json.loads(messages[-1]["content"])
-                    return {"role": "assistant", "content": result["items"][0]["horse"]}, {}
+                    return {"role": "assistant", "content": result["items"][0]["horse_name"]}, {}
                 self.assertIn("jra_result", {entry["function"]["name"] for entry in tools})
                 return {"role": "assistant", "content": None, "tool_calls": [{
                     "id": "jra-1", "type": "function", "function": {

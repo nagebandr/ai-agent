@@ -7,6 +7,7 @@ from time import time
 
 from .gateway import GatewayError
 from .generation import COMPACTION_MAX_TOKENS, GenerationLimits, estimate
+from ..tools.jra_skill import tool_diagnostics as jra_diagnostics
 from ..tools.mcp import connect
 from ..tools.web_skill import SearchInputError
 
@@ -207,6 +208,8 @@ class Agent:
             if search_diagnostics is not None and isinstance(exc, (SearchInputError, json.JSONDecodeError)):
                 search_diagnostics["error_detail"] = str(exc)
         fields = {"tool": name, "skill": skill, "error": error}
+        if skill == "jra-racing" and name in {"jra_schedule", "jra_result"}:
+            fields["jra"] = jra_diagnostics(arguments, result, error)
         if skill == "yandex-smart-home" and error == "ValueError":
             fields["error_detail"] = result["error"]
         if search_diagnostics is not None:

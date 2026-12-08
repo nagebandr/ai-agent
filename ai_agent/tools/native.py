@@ -2,6 +2,7 @@
 
 import base64
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -121,13 +122,19 @@ AGENDA_TOOLS = {
 }
 
 
+WSLG_X11_DIRECTORY = Path("/mnt/wslg/.X11-unix")
+
+
 class NativeTools:
-    def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str, *, agenda=None):
+    def __init__(
+        self, instructions: Instructions, cwd: Path, image: str | None, shell: str, *, agenda=None, wslg_gui=False,
+    ):
         self.instructions = instructions
         self.root = instructions.root
         self.cwd = cwd
         self.image = image
         self.shell_name = shell
+        self.wslg_gui = wslg_gui
         self.skills = instructions.skills()
         self.seen_guidance = instructions.guidance(cwd)
         self.criminal_code = CriminalCode() if UK_RF_SKILL in self.skills else None
@@ -267,6 +274,15 @@ class NativeTools:
         ]
         if os.name == "posix":
             argv.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        if self.wslg_gui:
+            display = os.environ.get("DISPLAY", "")
+            match = re.fullmatch(r":([0-9]+)(?:\.[0-9]+)?", display)
+            if not match or not (WSLG_X11_DIRECTORY / f"X{match[1]}").is_socket():
+                raise ValueError("Дисплей WSLg недоступен. Проверьте DISPLAY и X11-сокет в /mnt/wslg/.X11-unix.")
+            argv.extend([
+                "--mount", f"type=bind,source={WSLG_X11_DIRECTORY},target=/tmp/.X11-unix,readonly",
+                "--env", f"DISPLAY={display}",
+            ])
         with tempfile.TemporaryDirectory(prefix="ai-agent-shell-") as scratch, tempfile.TemporaryFile() as output:
             private_prompt = self.root / PROMPT_FILENAME
             if private_prompt.exists() or private_prompt.is_symlink():

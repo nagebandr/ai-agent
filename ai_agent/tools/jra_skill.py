@@ -228,6 +228,11 @@ def get_week_races(ref_date: Optional[date] = None, **filters) -> list[dict[str,
     return results
 
 
+def _split_horse_name(value):
+    match = re.fullmatch(r"(.+?)\s*\(([A-Z]{2,3})\)", value)
+    return (match[1].strip(), match[2]) if match else (value.strip(), "")
+
+
 def get_race_results(
     result_params: dict[str, str],
     top_n: Optional[int] = 3,
@@ -245,19 +250,27 @@ def get_race_results(
         raise ValueError("На странице результатов JRA не найдена таблица заезда.")
 
     pos_table = outer_pos.find("table", class_="running")
-    all_running_tables = soup.find_all("table", class_="running")
-    horses_table = (
-        all_running_tables[3] if len(all_running_tables) > 3 else None
-    )
+    if not pos_table:
+        raise ValueError("На странице результатов JRA отсутствует таблица финиша.")
+    rows = [
+        [cell.get_text(" ", strip=True) for cell in row.find_all("td")]
+        for row in pos_table.find_all("tr")[2:]
+    ]
+    rows = [cells for cells in rows if len(cells) >= 10]
+    finishers = {_split_horse_name(cells[3])[0] for cells in rows}
 
-    # 1. Парсим таблицу участников (родословная, жокей, тренер, владелец, заводчик)
+    # Match participant rows by horse name because optional tables change their position.
     horse_details: dict[str, dict[str, str]] = {}
-    if horses_table:
-        for row in horses_table.find_all("tr")[1:]:
-            cells = row.find_all(["td", "th"])
+    for table in soup.find_all("table", class_="running"):
+        if table is outer_pos or table is pos_table:
+            continue
+        for row in table.find_all("tr")[1:]:
+            cells = row.find_all(["td", "th"], recursive=False)
             if len(cells) < 6:
                 continue
-            horse_name = cells[1].get_text(" ", strip=True).split("(")[0]
+            horse_name, _ = _split_horse_name(cells[1].get_text(" ", strip=True))
+            if horse_name not in finishers:
+                continue
             sire, dam = _split_br(cells[2])
             dams_sire, dams_dam = _split_br(cells[3])
             jockey, trainer = _split_br(cells[4])
@@ -274,22 +287,12 @@ def get_race_results(
                 "breeder": breeder,
             }
 
-    # 2. Парсим таблицу результатов (первые 2 строки — шапка)
     results: list[dict[str, Any]] = []
-    if not pos_table:
-        raise ValueError("На странице результатов JRA отсутствует таблица финиша.")
-
-    rows = pos_table.find_all("tr")[2:]
-    for row in rows:
-        cells = [c.get_text(" ", strip=True) for c in row.find_all("td")]
-        if len(cells) < 10:
-            continue
-
+    for cells in rows:
         fp = cells[0]
         bk = cells[1]
         hs = cells[2]
-        horse_name, country_code = cells[3].split("(")
-        country_code = country_code[:-1]
+        horse_name, country_code = _split_horse_name(cells[3])
         sex_age = cells[4]
         weight_kg = cells[5]
 
@@ -416,6 +419,32 @@ def result_page(name, year=None, race_date=None, top=3, offset=0,
     results = get_race_results(race["result_params"], top_n=top or None,
                                include_pedigree=include_pedigree, include_corners=include_corners)
     return {"status": "ok", "race": _race_summary(race), **_page(results, offset, 4)}
+
+
+def tool_diagnostics(arguments, result, error):
+    filters = {}
+    for key in ("name", "year", "month", "week_of", "grade", "race_date", "top", "offset"):
+        if key in arguments:
+            value = arguments[key]
+            filters[key] = value[:120] if isinstance(value, str) else value if type(value) is int else None
+
+    details = {"filters": filters}
+    if error:
+        return {**details, "status": "error", "error_detail": result["error"][:300]}
+    items = result.get("items", [])
+    details.update(
+        status=result.get("status", "ok" if items else "empty"),
+        items=len(items),
+        next_offset=result.get("next_offset"),
+    )
+    if "today_in_japan" in result:
+        details["today_in_japan"] = result["today_in_japan"]
+    races = [result["race"]] if "race" in result else items
+    details["races"] = [
+        {key: race[key] for key in ("name", "date", "has_result") if key in race}
+        for race in races
+    ]
+    return details
 
 
 def calendar_text(races: list[dict[str, Any]]) -> str:
