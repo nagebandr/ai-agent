@@ -234,6 +234,24 @@ def _split_horse_name(value):
     return (match[1].strip(), match[2]) if match else (value.strip(), "")
 
 
+def _margin_parse(value):
+    margins = {
+        "NS": "Nose",
+        "HD": "Head",
+        "NK": "Neck",
+        "DS": "Distance",
+        "DH": "Dead Heat",
+        "DQ&P": "Demoted",
+        "DQ": "Disqualified",
+        "S": "Scratched",
+        "FF": "Fail to finish",
+        "ER": "Excluded from running"
+    }
+    if value in margins:
+        return margins[value]
+    return value
+
+
 def get_race_results(
     result_params: dict[str, str],
     top_n: Optional[int] = 3,
@@ -300,7 +318,7 @@ def get_race_results(
         # Первые 6 колонок и последние 4 колонки фиксированы, между ними — повороты (1c, 2c, ...)
         corners = [c for c in cells[6:-4] if c]
         finish_time = cells[-4]
-        margin = cells[-3]
+        margin = _margin_parse(cells[-3])
         win_fav = cells[-2]
         win_odds = cells[-1]
 
@@ -313,7 +331,7 @@ def get_race_results(
             "sex/age": sex_age,
             "weight_kg": weight_kg,
             "finish_time": finish_time,
-            "отставание": margin,
+            "margin": margin,
             "rating_by_win_odds": win_fav,
             "win_odds": win_odds,
         }
