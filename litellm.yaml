@@ -1,6 +1,6 @@
 model_list:
-  - model_name: gigachat-lightning
+  - model_name: qwen3-14b-abliterated
     litellm_params:
-      model: openai/gigachat-lightning
+      model: openai/qwen3-14b-abliterated
       api_base: http://127.0.0.1:8080/v1
       api_key: local

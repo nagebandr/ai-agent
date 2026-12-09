@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-DEFAULT_CONTEXT_WINDOW = 4096
+DEFAULT_CONTEXT_WINDOW = 32768
 MIN_CONTEXT_WINDOW = 1024
 CONTEXT_MARGIN = 128
 COMPACTION_MAX_TOKENS = 256
@@ -30,4 +30,4 @@ class GenerationLimits:
 
     @property
     def reply_tokens(self) -> int:
-        return min(512, self.window // 8)
+        return min(2048, self.window // 8)

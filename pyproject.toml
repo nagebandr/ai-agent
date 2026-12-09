@@ -11,13 +11,18 @@ requires-python = ">=3.12"
 dependencies = [
     "PyYAML>=6.0",
     "beautifulsoup4>=4.12",
+    "markdown-it-py>=4.0,<5",
 ]
 
 [tool.setuptools]
-packages = ["ai_agent"]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["ai_agent", "ai_agent.*"]
+namespaces = false
 
 [tool.setuptools.package-data]
-ai_agent = ["logo.png", "Putin.png", "agenda.js"]
+ai_agent = ["resources/web/*.html", "resources/web/*.css", "resources/web/*.js", "resources/web/images/*.png"]
 
 [tool.ruff]
 target-version = "py312"

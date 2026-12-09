@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Госпромпт AI</title>
+<link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+<div class="app">
+  <header>
+    <img src="/logo.png" alt="" width="36" height="36">
+    <h1>Госпромпт AI</h1>
+    <button id="open-agenda" type="button">Календарь</button>
+    <button id="toggle-chats" type="button" aria-controls="sidebar" aria-expanded="false">Чаты</button>
+  </header>
+  <aside id="sidebar" aria-labelledby="chats-heading">
+    <button id="new-chat" type="button" disabled>＋ Новый чат</button>
+    <h2 id="chats-heading">Чаты</h2>
+    <ul id="chat-list"></ul>
+    <div class="gzhel" aria-hidden="true"></div>
+    <details>
+      <summary>Расход токенов</summary>
+      <div id="usage"></div>
+    </details>
+  </aside>
+  <main aria-label="Чат">
+    <figure class="portrait">
+      <div class="gzhel" aria-hidden="true"></div>
+      <div class="portrait-photo">
+        <img src="/Putin.png" alt="Портрет Владимира Путина" width="365" height="547">
+        <canvas aria-hidden="true" width="365" height="547"></canvas>
+      </div>
+      <div class="gzhel" aria-hidden="true"></div>
+      <figcaption>Владимир Путин</figcaption>
+    </figure>
+    <div id="transcript"><div id="jobs" aria-live="polite"></div></div>
+    <div class="composer">
+      <button id="reminder-alert" type="button" aria-live="polite" hidden></button>
+      <div class="gzhel" aria-hidden="true"></div>
+      <p id="chat-status" role="status"></p>
+      <p id="context-usage" data-window="__CONTEXT_WINDOW__">
+        <meter id="context-meter" min="0" max="__CONTEXT_WINDOW__" value="0"
+               aria-label="Заполнение контекста" hidden></meter>
+        <span id="context-label">Окно контекста · __CONTEXT_WINDOW__ токенов</span>
+      </p>
+      <form>
+        <textarea id="prompt" rows="2" required maxlength="__PROMPT_LENGTH__"
+                  aria-label="Сообщение" placeholder="Напишите сообщение"></textarea>
+        <button type="submit" disabled>Отправить</button>
+      </form>
+    </div>
+  </main>
+</div>
+<dialog id="agenda-dialog" aria-labelledby="agenda-title">
+  <div class="agenda-bar">
+    <h2 id="agenda-title">Календарь</h2>
+    <button id="close-agenda" type="button">Закрыть</button>
+  </div>
+  <div class="agenda-bar">
+    <button id="prev-month" type="button" aria-label="Предыдущий месяц">‹</button>
+    <strong id="calendar-month" aria-live="polite"></strong>
+    <button id="next-month" type="button" aria-label="Следующий месяц">›</button>
+  </div>
+  <div id="calendar-days"></div>
+  <h3 id="calendar-selected"></h3>
+  <ul id="calendar-events"></ul>
+  <h3>Напоминания</h3>
+  <ul id="agenda-reminders"></ul>
+  <p id="agenda-status" role="status"></p>
+</dialog>
+<script src="/chat.js"></script>
+<script src="/agenda.js"></script>
+</body>
+</html>

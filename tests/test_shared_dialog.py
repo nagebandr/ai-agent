@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ai_agent.store import Store
-from ai_agent.telegram import TelegramBot, TelegramError
+from ai_agent.core.store import Store
+from ai_agent.interfaces.telegram import TelegramBot, TelegramError
 
 
 class BotAPI:

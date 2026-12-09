@@ -2,14 +2,15 @@
 
 import base64
 import os
+import re
 import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-from . import jra_skill, web_skill
-from .instructions import PROMPT_FILENAME, Instructions
+from . import jra_skill, web_skill, yandex_home
+from ..core.instructions import PROMPT_FILENAME, Instructions
 from .uk_rf import CriminalCode
 
 
@@ -81,7 +82,9 @@ JRA_TOOLS = [
 WEB_SKILL = "web-search"
 WEB_TOOLS = [
     tool("search_web", "Search the public web and return links with snippets.", {
-        "query": STRING, "region": STRING, "backend": STRING,
+        "query": STRING,
+        "region": {"type": "string", "description": "Search region, e.g. ru-ru or us-en. Defaults to ru-ru."},
+        "backend": {"type": "string", "description": "Omit or use auto unless DDGS is installed."},
         "timelimit": {"type": "string", "enum": list(web_skill.TIME_LIMITS)},
         "max_results": {"type": "integer", "minimum": 1, "maximum": 8},
         "page": {"type": "integer", "minimum": 1, "maximum": 10},
@@ -91,6 +94,18 @@ WEB_TOOLS = [
         "max_chars": {"type": "integer", "minimum": 1, "maximum": 1200},
     }, ["url"]),
 ]
+
+YANDEX_HOME_SKILL = "yandex-smart-home"
+YANDEX_HOME_TOOLS = [
+    tool("yandex_home_devices", "List devices in Yandex Smart Home. Continue at next_offset.", {
+        "offset": {"type": "integer", "minimum": 0},
+    }, []),
+    tool("yandex_home_set_light", "Switch a Yandex Smart Home light on or off on explicit user request.", {
+        "device_id": {"type": "string", "description": "ID returned by yandex_home_devices"},
+        "enabled": {"type": "boolean"},
+    }, ["device_id", "enabled"]),
+]
+
 
 CALENDAR_ACTIONS = ("list", "create", "update", "delete")
 REMINDER_ACTIONS = ("list", "create", "cancel")
@@ -107,13 +122,19 @@ AGENDA_TOOLS = {
 }
 
 
+WSLG_X11_DIRECTORY = Path("/mnt/wslg/.X11-unix")
+
+
 class NativeTools:
-    def __init__(self, instructions: Instructions, cwd: Path, image: str | None, shell: str, *, agenda=None):
+    def __init__(
+        self, instructions: Instructions, cwd: Path, image: str | None, shell: str, *, agenda=None, wslg_gui=False,
+    ):
         self.instructions = instructions
         self.root = instructions.root
         self.cwd = cwd
         self.image = image
         self.shell_name = shell
+        self.wslg_gui = wslg_gui
         self.skills = instructions.skills()
         self.seen_guidance = instructions.guidance(cwd)
         self.criminal_code = CriminalCode() if UK_RF_SKILL in self.skills else None
@@ -131,6 +152,8 @@ class NativeTools:
             definitions = definitions + JRA_TOOLS
         if WEB_SKILL in self.skills:
             definitions = definitions + WEB_TOOLS
+        if YANDEX_HOME_SKILL in self.skills:
+            definitions = definitions + YANDEX_HOME_TOOLS
         return definitions + list(self.agenda_tools.values())
 
     def jra_export_calendar(self, path: str, **filters):
@@ -144,6 +167,20 @@ class NativeTools:
         if isinstance(result, dict):
             return result
         return {"path": target.relative_to(self.root).as_posix(), "events": len(races)}
+
+    def skill_for_tool(self, name, arguments):
+        if name == "load_skill":
+            skill = arguments.get("name")
+            return skill if isinstance(skill, str) and skill in self.skills else None
+        if name in self.agenda_tools:
+            return name
+        for skill, definitions in (
+            (UK_RF_SKILL, UK_RF_TOOLS), (JRA_SKILL, JRA_TOOLS), (WEB_SKILL, WEB_TOOLS),
+            (YANDEX_HOME_SKILL, YANDEX_HOME_TOOLS),
+        ):
+            if any(item["function"]["name"] == name for item in definitions):
+                return skill
+        return None
 
     def load_skill(self, name: str) -> dict:
         _, path = self.skills[name]
@@ -237,6 +274,15 @@ class NativeTools:
         ]
         if os.name == "posix":
             argv.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        if self.wslg_gui:
+            display = os.environ.get("DISPLAY", "")
+            match = re.fullmatch(r":([0-9]+)(?:\.[0-9]+)?", display)
+            if not match or not (WSLG_X11_DIRECTORY / f"X{match[1]}").is_socket():
+                raise ValueError("Дисплей WSLg недоступен. Проверьте DISPLAY и X11-сокет в /mnt/wslg/.X11-unix.")
+            argv.extend([
+                "--mount", f"type=bind,source={WSLG_X11_DIRECTORY},target=/tmp/.X11-unix,readonly",
+                "--env", f"DISPLAY={display}",
+            ])
         with tempfile.TemporaryDirectory(prefix="ai-agent-shell-") as scratch, tempfile.TemporaryFile() as output:
             private_prompt = self.root / PROMPT_FILENAME
             if private_prompt.exists() or private_prompt.is_symlink():
@@ -260,7 +306,7 @@ class NativeTools:
             output.seek(0)
             return {"exit_code": result.returncode, "output": output.read(4000).decode("utf-8", "replace")}
 
-    def call(self, name: str, arguments: dict):
+    def call(self, name: str, arguments: dict, *, search_diagnostics=None):
         if name == "load_skill":
             return self.load_skill(**arguments)
         if name in self.agenda_tools:
@@ -273,9 +319,14 @@ class NativeTools:
             return getattr(self.agenda, f"{prefix}_{action}")(**fields)
         if WEB_SKILL in self.skills:
             if name == "search_web":
-                return web_skill.search_web(**arguments)
+                return web_skill.search_web(**arguments, diagnostics=search_diagnostics)
             if name == "fetch_page_content":
                 return web_skill.fetch_page_content(**arguments)
+        if YANDEX_HOME_SKILL in self.skills:
+            if name == "yandex_home_devices":
+                return yandex_home.list_devices(**arguments)
+            if name == "yandex_home_set_light":
+                return yandex_home.set_light(**arguments)
         if JRA_SKILL in self.skills:
             if name == "jra_schedule":
                 return jra_skill.schedule_page(**arguments)

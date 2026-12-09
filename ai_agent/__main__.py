@@ -4,16 +4,16 @@ from os import environ
 from pathlib import Path
 from time import sleep, time
 
-from .agenda import Agenda
-from .agent import Agent
-from .gateway import GatewayClient
-from .generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
-from .instructions import Instructions
-from .native import NativeTools
-from .store import Store
-from .telegram import TelegramBot, TelegramClient
-from .telemetry import Trace
-from .web import serve
+from .core.agent import Agent
+from .core.gateway import GatewayClient
+from .core.generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
+from .core.instructions import Instructions
+from .core.store import Store
+from .core.telemetry import Trace
+from .interfaces.telegram import TelegramBot, TelegramClient
+from .interfaces.web import serve
+from .tools.agenda import Agenda
+from .tools.native import NativeTools
 
 
 def main() -> None:
@@ -40,6 +40,7 @@ def main() -> None:
     parser.add_argument("--mcp-config", type=Path, default=environ.get("AI_AGENT_MCP_CONFIG"))
     parser.add_argument("--docker-image", default=environ.get("AI_AGENT_DOCKER_IMAGE"))
     parser.add_argument("--shell", choices=("sh", "pwsh"), default="sh")
+    parser.add_argument("--wslg-gui", action="store_true", help="Подключить X11-дисплей WSLg к Docker shell")
     parser.add_argument(
         "--context-window", type=int,
         default=environ.get("AI_AGENT_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW),
@@ -60,6 +61,8 @@ def main() -> None:
         parser.error("Некорректный номер чата.")
     if args.docker_image and args.docker_image.startswith("-"):
         parser.error("Некорректный образ Docker.")
+    if args.wslg_gui and not args.docker_image:
+        parser.error("--wslg-gui требует --docker-image.")
 
     current = Path.cwd()
     root = args.workspace or next(
@@ -86,7 +89,7 @@ def main() -> None:
     relative_cwd = cwd.relative_to(root).as_posix()
     gateway = GatewayClient(
         url=environ.get("AI_AGENT_GATEWAY_URL", "http://127.0.0.1:4000/v1"),
-        model=environ.get("AI_AGENT_MODEL", "gigachat-lightning"),
+        model=environ.get("AI_AGENT_MODEL", "qwen3-14b-abliterated"),
         api_key=environ.get("AI_AGENT_GATEWAY_KEY"),
     )
 
@@ -96,7 +99,8 @@ def main() -> None:
         error = None
         try:
             tools = NativeTools(
-                instructions, instructions.path(job["cwd"]), args.docker_image, args.shell, agenda=agenda,
+                instructions, instructions.path(job["cwd"]), args.docker_image, args.shell,
+                agenda=agenda, wslg_gui=args.wslg_gui,
             )
             agent = Agent(
                 gateway,
@@ -140,7 +144,7 @@ def main() -> None:
         elif args.usage:
             print(json.dumps(store.usage(), ensure_ascii=False, indent=2))
         elif args.web:
-            serve(store, run, relative_cwd, args.port)
+            serve(store, run, relative_cwd, args.port, args.context_window)
         elif args.telegram:
             owner = environ.get("AI_AGENT_TELEGRAM_OWNER_ID", "")
             if not owner.isascii() or not owner.isdecimal():
