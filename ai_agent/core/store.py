@@ -9,6 +9,7 @@ from collections import Counter
 from contextlib import closing
 from math import sqrt
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 MAX_PROMPT_LENGTH = 16000
@@ -45,10 +46,13 @@ class Store:
                 CREATE TABLE IF NOT EXISTS jobs (
                     id INTEGER PRIMARY KEY, cwd TEXT NOT NULL, prompt TEXT NOT NULL,
                     source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-                    answer TEXT, trace TEXT NOT NULL
+                    answer TEXT, trace TEXT NOT NULL, started_at REAL
                 );
                 CREATE TABLE IF NOT EXISTS chats (
-                    id INTEGER PRIMARY KEY
+                    id INTEGER PRIMARY KEY, deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS job_sequence (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), last_job INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS state (
                     id INTEGER PRIMARY KEY, history TEXT NOT NULL, summary TEXT NOT NULL
@@ -58,6 +62,10 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY, trace TEXT NOT NULL, data TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS skill_calls (
+                    id INTEGER PRIMARY KEY, trace TEXT NOT NULL, call_id TEXT NOT NULL, data TEXT NOT NULL,
+                    UNIQUE (trace, call_id)
                 );
                 CREATE TABLE IF NOT EXISTS telegram_updates (
                     stream TEXT NOT NULL, update_id INTEGER NOT NULL,
@@ -80,12 +88,20 @@ class Store:
                     WHERE closed IS NULL;
             """)
             db.execute("BEGIN IMMEDIATE")
+            db.execute("""
+                INSERT OR IGNORE INTO job_sequence (id, last_job)
+                SELECT 1, coalesce(max(id), 0) FROM jobs
+            """)
             # Existing conversations belong to the first chat.
             db.execute("INSERT OR IGNORE INTO chats (id) VALUES (1)")
+            if "deleted" not in {column["name"] for column in db.execute("PRAGMA table_info(chats)")}:
+                db.execute("ALTER TABLE chats ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
             for table in ("jobs", "memory"):
                 columns = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
                 if "chat_id" not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 1")
+            if "started_at" not in {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN started_at REAL")
             db.execute("CREATE INDEX IF NOT EXISTS memory_chat ON memory (chat_id)")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_chat ON jobs (chat_id)")
             db.execute("CREATE INDEX IF NOT EXISTS events_trace ON events (trace)")
@@ -101,7 +117,7 @@ class Store:
 
     def has_chat(self, chat_id: int) -> bool:
         with closing(self.open()) as db:
-            return db.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone() is not None
+            return db.execute("SELECT 1 FROM chats WHERE id = ? AND deleted = 0", (chat_id,)).fetchone() is not None
 
     def list_chats(self):
         with closing(self.open()) as db:
@@ -110,15 +126,41 @@ class Store:
                     SELECT substr(prompt, 1, 80) FROM jobs
                     WHERE chat_id = chats.id ORDER BY id LIMIT 1
                 ) AS title
-                FROM chats ORDER BY chats.id DESC
+                FROM chats WHERE deleted = 0 ORDER BY chats.id DESC
             """)]
+
+    def delete_chats(self, chat_id: int | None = None) -> int:
+        with closing(self.open()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""
+                CREATE TEMP TABLE selected_chats AS
+                SELECT id FROM chats WHERE deleted = 0 AND (? IS NULL OR id = ?)
+            """, (chat_id, chat_id))
+            if db.execute("""
+                SELECT 1 FROM jobs WHERE chat_id IN (SELECT id FROM selected_chats)
+                AND status IN ('pending', 'running') LIMIT 1
+            """).fetchone():
+                raise ValueError("Дождитесь завершения запросов в этих чатах.")
+            db.execute("""
+                UPDATE telegram_updates SET job = NULL, reply = NULL, delivered = 1
+                WHERE job IN (SELECT id FROM jobs WHERE chat_id IN (SELECT id FROM selected_chats))
+            """)
+            db.execute("""
+                DELETE FROM skill_calls WHERE trace IN (
+                    SELECT trace FROM jobs WHERE chat_id IN (SELECT id FROM selected_chats)
+                )
+            """)
+            db.execute("DELETE FROM memory WHERE chat_id IN (SELECT id FROM selected_chats)")
+            db.execute("DELETE FROM state WHERE id IN (SELECT id FROM selected_chats)")
+            db.execute("DELETE FROM jobs WHERE chat_id IN (SELECT id FROM selected_chats)")
+            return db.execute("UPDATE chats SET deleted = 1 WHERE id IN (SELECT id FROM selected_chats)").rowcount
 
     def chat_jobs(self, chat_id: int, *, activity=False):
         with closing(self.open()) as db:
-            if not db.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone():
+            if not db.execute("SELECT 1 FROM chats WHERE id = ? AND deleted = 0", (chat_id,)).fetchone():
                 return None
             rows = [dict(row) for row in db.execute("""
-                SELECT id, prompt, status, answer FROM jobs
+                SELECT id, prompt, status, answer, started_at FROM jobs
                 WHERE chat_id = ? ORDER BY id DESC
             """, (chat_id,))]
             if activity:
@@ -133,13 +175,18 @@ class Store:
     def _submit(db, cwd, prompt, source, chat_id):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_LENGTH:
             raise ValueError(f"Введите сообщение длиной от 1 до {MAX_PROMPT_LENGTH} символов.")
+        if chat_id is None:
+            db.execute("INSERT INTO chats (deleted) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM chats WHERE deleted = 0)")
+        next_id = db.execute(
+            "UPDATE job_sequence SET last_job = last_job + 1 WHERE id = 1 RETURNING last_job"
+        ).fetchone()[0]
         job = db.execute(
             """
-            INSERT INTO jobs (cwd, prompt, source, trace, chat_id)
-            SELECT ?, ?, ?, ?, id FROM chats
-            WHERE id = coalesce(?, (SELECT max(id) FROM chats))
+            INSERT INTO jobs (id, cwd, prompt, source, trace, chat_id)
+            SELECT ?, ?, ?, ?, ?, id FROM chats
+            WHERE deleted = 0 AND id = coalesce(?, (SELECT max(id) FROM chats WHERE deleted = 0))
             """,
-            (cwd, prompt, source, uuid4().hex, chat_id),
+            (next_id, cwd, prompt, source, uuid4().hex, chat_id),
         )
         if not job.rowcount:
             raise ValueError("Чат не найден.")
@@ -195,7 +242,7 @@ class Store:
     def get(self, job: int, *, activity=False):
         with closing(self.open()) as db:
             row = db.execute(
-                "SELECT id, status, answer FROM jobs WHERE id = ?", (job,)
+                "SELECT id, status, answer, started_at FROM jobs WHERE id = ?", (job,)
             ).fetchone()
             if row is None:
                 return None
@@ -204,30 +251,72 @@ class Store:
                 self.add_activity(db, [result])
             return result
 
+    def record_skill_call(self, trace, call_id, details):
+        with closing(self.open()) as db, db:
+            db.execute("""
+                INSERT INTO skill_calls (trace, call_id, data) VALUES (?, ?, ?)
+                ON CONFLICT (trace, call_id) DO UPDATE SET data = excluded.data
+            """, (trace, call_id, json.dumps(details, ensure_ascii=False)))
+
     @staticmethod
     def add_activity(db, rows):
         by_id = {row["id"]: row for row in rows}
+        selected = (json.dumps(list(by_id)),)
+        legacy = {}
         for row in db.execute("""
             SELECT jobs.id, events.data FROM json_each(?) AS selected
             JOIN jobs ON jobs.id = selected.value
             JOIN events ON events.trace = jobs.trace
             ORDER BY events.id
-        """, (json.dumps(list(by_id)),)):
+        """, selected):
             job = by_id[row["id"]]
             event = json.loads(row["data"])
-            if event.get("kind") == "llm" and event.get("window") and not event.get("compaction"):
+            if event.get("kind") == "llm":
                 usage = event.get("usage", {})
-                if isinstance(usage.get("total_tokens"), int):
+                if type(usage.get("total_tokens")) is not int:
+                    continue
+                if event.get("window") and not event.get("compaction"):
                     job["context"] = {
                         "window": event["window"],
                         "used": usage["total_tokens"],
                         "estimated": bool(usage.get("estimated")),
                     }
+                    job.pop("generation_speed", None)
+                    speed = usage.get("generation_tps")
+                    generated = usage.get("completion_tokens")
+                    duration = event.get("duration_ms")
+                    if type(speed) in (int, float) and 0 < speed < float("inf"):
+                        job["generation_speed"] = {"tokens_per_second": speed, "estimated": False}
+                    elif type(generated) is int and generated > 0 and type(duration) is int and duration > 0:
+                        job["generation_speed"] = {
+                            "tokens_per_second": generated * 1000 / duration, "estimated": True,
+                        }
+            elif event.get("kind") == "task":
+                duration = event.get("duration_ms")
+                if type(duration) is int and duration >= 0:
+                    job["duration_ms"] = duration
             elif event.get("kind") == "tool" and event.get("skill"):
-                field = "failed_skills" if event.get("error") else "skills"
-                skills = job.setdefault(field, [])
-                if event["skill"] not in skills:
-                    skills.append(event["skill"])
+                diagnostics = event.get("jra") or event.get("search") or {}
+                legacy.setdefault(row["id"], []).append({
+                    "skill": event["skill"],
+                    "tool": event["tool"],
+                    "status": "error" if event.get("error") else "ok",
+                    "request": diagnostics.get("filters", diagnostics.get("parameters")),
+                    "result": diagnostics or event.get("error_detail") or event.get("error"),
+                })
+        for row in db.execute("""
+            SELECT jobs.id, skill_calls.data FROM json_each(?) AS selected
+            JOIN jobs ON jobs.id = selected.value
+            JOIN skill_calls ON skill_calls.trace = jobs.trace
+            ORDER BY skill_calls.id
+        """, selected):
+            job = by_id[row["id"]]
+            call = json.loads(row["data"])
+            if call["status"] == "running" and job["status"] == "failed":
+                call.update(status="error", result={"error": "Выполнение было прервано."})
+            job.setdefault("skill_calls", []).append(call)
+        for job_id, calls in legacy.items():
+            by_id[job_id].setdefault("skill_calls", calls)
 
     def conversation(self, prompt: str, chat_id: int):
         query = vector(prompt)
@@ -301,7 +390,7 @@ class Store:
                     job = row["id"]
                     chat_id = row["chat_id"]
                     with db:
-                        db.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job,))
+                        db.execute("UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?", (time(), job))
                     try:
                         history, memory, summary = self.conversation(row["prompt"], chat_id)
                         answer, history, summary = run(row, history, memory, summary)

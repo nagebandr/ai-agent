@@ -84,8 +84,6 @@ def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
                     self.send(404, {"error": "Чат не найден."})
                 else:
                     self.send(200, [web_result(result) for result in history])
-            elif self.path == "/usage":
-                self.send(200, store.usage())
             elif self.path.startswith("/jobs/") and self.path[6:].isascii() and self.path[6:].isdigit() and len(self.path) < 24:
                 job = store.get(int(self.path[6:]), activity=True)
                 if job:
@@ -94,6 +92,29 @@ def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
                     self.send(404, {"error": "Задача не найдена."})
             else:
                 self.send(404, {"error": "Страница не найдена."})
+
+        def do_DELETE(self):
+            if not self.local():
+                return
+            chat_id = None
+            if self.path != "/chats":
+                number = self.path.removeprefix("/chats/")
+                if not self.path.startswith("/chats/") or not number.isascii() or not number.isdigit() or len(number) > 19:
+                    self.send(404, {"error": "Чат не найден."})
+                    return
+                chat_id = int(number)
+                if not 0 < chat_id < 2**63:
+                    self.send(404, {"error": "Чат не найден."})
+                    return
+            try:
+                deleted = store.delete_chats(chat_id)
+            except ValueError as exc:
+                self.send(409, {"error": str(exc)})
+                return
+            if chat_id is not None and not deleted:
+                self.send(404, {"error": "Чат не найден."})
+            else:
+                self.send(200, {"deleted": deleted})
 
         def get_agenda(self):
             try:

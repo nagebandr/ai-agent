@@ -99,57 +99,19 @@ function enablePortraitGaze() {
   motion.addEventListener('change', reset);
 }
 
-function paintGzhelBorder() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 384;
-  canvas.height = 96;
-  const brush = canvas.getContext('2d');
-  if (!brush) return;
-  brush.scale(3, 3);
-  brush.strokeStyle = '#24569e';
-  brush.lineWidth = .65;
-
-  function line(path) { brush.stroke(new Path2D(path)); }
-  function stroke(path, top, bottom) {
-    const cobalt = brush.createLinearGradient(0, top, 0, bottom);
-    cobalt.addColorStop(0, '#dceafa');
-    cobalt.addColorStop(.45, '#6f9fd3');
-    cobalt.addColorStop(1, '#103c83');
-    brush.fillStyle = cobalt;
-    brush.fill(new Path2D(path));
-  }
-
-  line('M0 2 H128 M0 30 H128');
-  for (const x of [0, 16, 32, 48, 64, 80, 96, 112]) {
-    line(`M${x} 29 q8 -7 16 0`);
-  }
-  for (const direction of [-1, 1]) {
-    brush.save();
-    brush.translate(64, 0);
-    brush.scale(direction, 1);
-    line('M10 20 C26 26 29 8 49 13 C59 16 51 25 44 21 C40 19 45 16 48 18');
-    stroke('M16 21 C18 13 23 8 34 8 C30 15 25 19 16 21 Z', 8, 21);
-    stroke('M20 22 C31 19 36 24 40 26 C30 29 24 26 20 22 Z', 20, 28);
-    stroke('M33 15 C36 8 42 5 48 6 C45 12 40 14 33 15 Z', 5, 16);
-    brush.restore();
-  }
-  stroke('M48 15 C48 8 57 5 63 11 C67 5 79 7 80 15 C80 23 71 26 64 27 C55 26 48 22 48 15 Z', 7, 26);
-  stroke('M51 13 C56 17 61 19 64 24 C59 25 52 20 51 13 Z', 13, 24);
-  stroke('M77 13 C73 17 66 20 64 24 C71 24 77 19 77 13 Z', 13, 24);
-  stroke('M55 12 C59 8 69 9 73 13 C71 18 62 20 58 16 C62 17 69 15 68 13 C65 11 60 12 55 12 Z', 9, 19);
-  document.documentElement.style.setProperty('--gzhel-pattern', `url(${canvas.toDataURL()})`);
-}
-
-const form = document.querySelector('form');
+const form = document.querySelector('#chat-form');
 const jobs = document.querySelector('#jobs');
 const transcript = document.querySelector('#transcript');
 const sidebar = document.querySelector('#sidebar');
 const toggleChats = document.querySelector('#toggle-chats');
 const newChat = document.querySelector('#new-chat');
+const deleteAll = document.querySelector('#delete-all-chats');
+const deleteDialog = document.querySelector('#delete-dialog');
 const submit = form.querySelector('button[type="submit"]');
 const chatStatus = document.querySelector('#chat-status');
 const chatList = document.querySelector('#chat-list');
 const input = document.querySelector('#prompt');
+const drafts = new Map();
 let activeChat = null;
 let busy = true;
 
@@ -172,9 +134,12 @@ function scrollToLatest() {
 
 function setBusy(value) {
   busy = value;
-  newChat.disabled = value;
-  submit.disabled = value || activeChat === null;
-  for (const button of chatList.querySelectorAll('button')) button.disabled = value;
+  newChat.disabled = busy;
+  deleteAll.disabled = busy || !chatList.children.length;
+  input.disabled = activeChat === null;
+  jobs.dataset.emptyText = activeChat === null ? 'Создайте новый чат' : 'Начните диалог';
+  submit.disabled = busy || activeChat === null || !input.value.trim();
+  for (const button of chatList.querySelectorAll('button')) button.disabled = busy;
 }
 
 async function read(path, options) {
@@ -183,41 +148,144 @@ async function read(path, options) {
   if (!response.ok) throw new Error(result.error);
   return result;
 }
+
 const contextUsage = document.querySelector('#context-usage');
 const contextMeter = document.querySelector('#context-meter');
 const contextLabel = document.querySelector('#context-label');
 const tokenNumber = new Intl.NumberFormat('ru');
+const tokenDelta = new Intl.NumberFormat('ru', {signDisplay: 'exceptZero'});
+const perfNumber = new Intl.NumberFormat('ru', {maximumFractionDigits: 2});
 
-function contextText(context) {
-  return 'Контекст последнего запроса · ' + (context.estimated ? '≈' : '') +
-    tokenNumber.format(context.used) + ' / ' + tokenNumber.format(context.window) + ' токенов';
+function contextText(context, window) {
+  const used = context ? (context.estimated ? '≈' : '') + tokenNumber.format(context.used) : '—';
+  return used + ' / ' + tokenNumber.format(window) + ' токенов';
 }
 
 function updateContext() {
-  const last = [...jobs.children].reverse().find(entry => entry.context);
-  contextMeter.hidden = !last;
-  if (last) {
-    const context = last.context;
-    contextMeter.max = context.window;
-    contextMeter.value = context.used;
-    contextLabel.textContent = contextText(context);
-  } else {
-    contextLabel.textContent = 'Окно контекста · ' +
-      tokenNumber.format(Number(contextUsage.dataset.window)) + ' токенов · расход пока неизвестен';
+  let context;
+  for (const entry of jobs.children) {
+    const next = entry.context;
+    const label = entry.querySelector('.message-context');
+    const parts = [];
+    if (next) {
+      const before = context?.used ?? 0;
+      const estimated = context?.estimated || next.estimated;
+      const delta = tokenDelta.format(next.used - before);
+      parts.push('Контекст ' + (estimated ? '≈' : '') + delta + ' токенов');
+      label.title = tokenNumber.format(before) + ' → ' + tokenNumber.format(next.used) + ' токенов';
+      context = next;
+    }
+    if (Number.isFinite(entry.durationMs)) {
+      parts.push('Время ответа ' + perfNumber.format(entry.durationMs / 1000) + ' с');
+    }
+    const speed = entry.generationSpeed;
+    if (speed) {
+      parts.push('Скорость ' + (speed.estimated ? '≈' : '') +
+        perfNumber.format(speed.tokens_per_second) + ' токенов/с');
+    }
+    const text = parts.join(' · ');
+    if (label.textContent !== text) label.textContent = text;
+  }
+  contextMeter.max = context?.window ?? Number(contextUsage.dataset.window);
+  contextMeter.value = context?.used ?? 0;
+  contextLabel.textContent = contextText(context, contextMeter.max);
+  contextMeter.setAttribute('aria-valuetext', contextLabel.textContent);
+}
+
+const jobStates = {pending: 'В очереди', running: 'В работе', failed: 'Ошибка'};
+
+function jobStatusText(result) {
+  const status = jobStates[result.status] || '';
+  if (result.status !== 'running' || !Number.isFinite(result.started_at)) return status;
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - result.started_at));
+  const minutes = Math.floor(elapsed / 60);
+  const secondsLeft = String(elapsed % 60).padStart(2, '0');
+  return status + ' · ' + minutes + ':' + secondsLeft;
+}
+const skillStates = {running: 'В процессе', error: 'Ошибка', ok: 'Успешно'};
+
+function labeledValue(label, value) {
+  const block = document.createElement('div');
+  const heading = document.createElement('strong');
+  const body = document.createElement('pre');
+  heading.textContent = label;
+  body.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  block.append(heading, body);
+  return block;
+}
+
+function renderSkill(call, expanded) {
+  const item = document.createElement('li');
+  const row = document.createElement('div');
+  const name = document.createElement('span');
+  const badge = document.createElement('span');
+  const toggle = document.createElement('button');
+  const payload = document.createElement('div');
+  name.className = 'skill-name';
+  name.textContent = call.skill;
+  row.className = 'skill-row';
+  toggle.type = 'button';
+  toggle.className = 'skill-toggle';
+  badge.className = 'skill-badge';
+  badge.dataset.status = call.status;
+  badge.textContent = skillStates[call.status];
+  payload.className = 'skill-payload';
+  payload.append(labeledValue('Запрос · ' + call.tool, call.request ?? 'Детали запроса не сохранены.'));
+  if (call.status !== 'running') {
+    payload.append(labeledValue(
+      call.status === 'error' ? 'Ошибка' : 'Результат', call.result ?? 'Детали результата не сохранены.'
+    ));
+  }
+  row.append(name, badge, toggle);
+  item.append(row, payload);
+
+  function setExpanded(open) {
+    payload.hidden = !open;
+    toggle.textContent = open ? '▾' : '▸';
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.setAttribute('aria-label', (open ? 'Свернуть детали: ' : 'Раскрыть детали: ') + call.skill);
+  }
+
+  setExpanded(expanded);
+  toggle.addEventListener('click', () => setExpanded(payload.hidden));
+  toggle.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !payload.hidden) {
+      event.stopPropagation();
+      setExpanded(false);
+    }
+  });
+  return item;
+}
+
+function showActivity(entry, result) {
+  const calls = result.skill_calls ?? [];
+  const list = entry.querySelector('.skill-list');
+  const signature = JSON.stringify(calls);
+  if (list.signature !== signature) {
+    const oldToggles = [...list.querySelectorAll('.skill-toggle')];
+    list.replaceChildren(...calls.map((call, index) => renderSkill(
+      call, oldToggles[index]?.getAttribute('aria-expanded') === 'true'
+    )));
+    const paths = new Set(calls.flatMap(call => [call.automatic_guide, call.opened_markdown]).filter(Boolean));
+    const files = entry.querySelector('.skill-files');
+    files.replaceChildren(...[...paths].map(path => {
+      const file = document.createElement('li');
+      const code = document.createElement('code');
+      code.textContent = path;
+      file.append(code);
+      return file;
+    }));
+    files.parentElement.hidden = !paths.size;
+    list.signature = signature;
+    list.parentElement.hidden = !calls.length;
   }
 }
 
-const states = {pending: 'В очереди', running: 'В работе', failed: 'Ошибка', done: 'Готово'};
-async function refresh() {
-  const rows = await read('/usage');
-  document.querySelector('#usage').textContent = rows.map(row =>
-    row.model + ' · вызовы: ' + row.calls + ' · токены: ' + row.total_tokens
-  ).join(' | ') || 'Вызовов пока нет';
-}
 function showResult(result, output) {
   const status = document.createElement('pre');
   status.className = 'message-status';
-  status.textContent = states[result.status] || '';
+  status.dataset.status = result.status;
+  status.textContent = jobStatusText(result);
   output.replaceChildren(status);
   if (result.answer_html) {
     const answer = document.createElement('div');
@@ -225,15 +293,13 @@ function showResult(result, output) {
     answer.innerHTML = result.answer_html;
     output.append(answer);
   } else if (result.answer) {
-    status.textContent += '\n' + result.answer;
+    status.textContent += (status.textContent ? '\n' : '') + result.answer;
   }
   const entry = output.parentElement;
   entry.context = result.context;
-  const details = [];
-  if (result.context) details.push(contextText(result.context));
-  if (result.skills?.length) details.push('Навыки · ' + result.skills.join(', '));
-  if (result.failed_skills?.length) details.push('Ошибка навыка · ' + result.failed_skills.join(', '));
-  entry.querySelector('.activity').textContent = details.join(' · ');
+  entry.durationMs = result.duration_ms;
+  entry.generationSpeed = result.generation_speed;
+  showActivity(entry, result);
 }
 
 function follow(result, output) {
@@ -252,20 +318,39 @@ async function poll(id, output) {
   if (!output.isConnected) return;
   try {
     const result = await read('/jobs/' + id);
-    follow(result, output);
-    if (!['pending', 'running'].includes(result.status)) await refresh();
-  } catch (error) { output.textContent = error.message; }
+    if (output.isConnected) follow(result, output);
+  } catch (error) {
+    if (output.isConnected) output.textContent = error.message;
+  }
 }
 
 function message(prompt) {
   const entry = document.createElement('article');
   const heading = document.createElement('h2');
   const output = document.createElement('div');
-  output.className = 'message-output';
+  const context = document.createElement('p');
+  const skillSection = document.createElement('div');
+  const skillLabel = document.createElement('p');
+  const skills = document.createElement('ul');
   heading.textContent = prompt;
-  const activity = document.createElement('div');
-  activity.className = 'activity';
-  entry.append(heading, output, activity);
+  output.className = 'message-output';
+  context.className = 'message-context';
+  skillSection.className = 'skill-section';
+  skillSection.hidden = true;
+  skillLabel.className = 'skill-label';
+  skillLabel.textContent = 'Навыки:';
+  skills.className = 'skill-list';
+  const fileSection = document.createElement('div');
+  const fileLabel = document.createElement('p');
+  const files = document.createElement('ul');
+  fileSection.className = 'skill-files-section';
+  fileSection.hidden = true;
+  fileLabel.className = 'skill-label';
+  fileLabel.textContent = 'Материалы:';
+  files.className = 'skill-files';
+  fileSection.append(fileLabel, files);
+  skillSection.append(skillLabel, skills, fileSection);
+  entry.append(heading, output, context, skillSection);
   return {entry, output};
 }
 
@@ -275,30 +360,51 @@ function post(path, payload) {
   });
 }
 
-async function listChats() {
-  const chats = await read('/chats');
+function renderChats(chats) {
   chatList.replaceChildren(...chats.map(chat => {
     const item = document.createElement('li');
     const button = document.createElement('button');
-    button.type = 'button';
-    button.disabled = busy;
-    button.textContent = chat.title?.trim() || 'Чат №' + chat.id;
+    const remove = document.createElement('button');
+    const title = chat.title?.trim() || 'Чат №' + chat.id;
+    button.type = remove.type = 'button';
+    button.disabled = remove.disabled = busy;
+    button.className = 'chat-link';
+    button.textContent = title;
+    button.title = title;
     if (chat.id === activeChat) button.setAttribute('aria-current', 'true');
     button.onclick = () => act(async () => {
-      await openChat(chat.id);
+      await openChat(chat.id, chats);
       showChats(false);
       input.focus();
     });
-    item.append(button);
+    remove.className = 'chat-delete';
+    const icon = document.createElement('span');
+    icon.className = 'trash-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    remove.append(icon);
+    remove.setAttribute('aria-label', 'Удалить чат «' + title + '»');
+    remove.title = 'Удалить чат';
+    remove.onclick = () => confirmDelete(chat.id, title);
+    item.append(button, remove);
     return item;
   }));
-  return chats;
 }
 
-async function openChat(id) {
+function resizeInput() {
+  input.style.height = 'auto';
+  input.style.height = input.scrollHeight + input.offsetHeight - input.clientHeight + 'px';
+}
+
+function setInput(value) {
+  input.value = value;
+  resizeInput();
+}
+
+async function openChat(id, chats) {
   const history = await read('/chats/' + id);
+  if (activeChat !== null) drafts.set(activeChat, input.value);
   activeChat = id;
-  input.value = '';
+  setInput(drafts.get(id) || '');
   jobs.replaceChildren(...history.reverse().map(result => {
     const {entry, output} = message(result.prompt);
     follow(result, output);
@@ -306,7 +412,7 @@ async function openChat(id) {
   }));
   updateContext();
   scrollToLatest();
-  await listChats();
+  renderChats(chats ?? await read('/chats'));
 }
 
 async function act(action) {
@@ -318,37 +424,77 @@ async function act(action) {
   finally { setBusy(false); }
 }
 
+function confirmDelete(id, title) {
+  const all = id === null;
+  deleteDialog.querySelector('#delete-title').textContent = all ? 'Удалить все чаты?' : 'Удалить чат?';
+  deleteDialog.querySelector('#delete-description').textContent = all
+    ? 'История всех чатов в этой рабочей области будет удалена.'
+    : 'История чата «' + title + '» будет удалена.';
+  deleteDialog.returnValue = '';
+  deleteDialog.addEventListener('close', () => {
+    if (deleteDialog.returnValue !== 'delete') return;
+    act(async () => {
+      await read(all ? '/chats' : '/chats/' + id, {method: 'DELETE'});
+      if (all) drafts.clear();
+      else drafts.delete(id);
+      const chats = await read('/chats');
+      if (all || activeChat === id) {
+        activeChat = null;
+        setInput('');
+        jobs.replaceChildren();
+        if (chats.length) await openChat(chats[0].id, chats);
+        else updateContext();
+      }
+      renderChats(chats);
+    }).then(() => {
+      if (!chatList.children.length) newChat.focus();
+    });
+  }, {once: true});
+  deleteDialog.showModal();
+}
+
+deleteAll.onclick = () => confirmDelete(null);
+
 newChat.onclick = () => act(async () => {
   const chat = await post('/chats', {});
   await openChat(chat.id);
   showChats(false);
-  chatStatus.textContent = 'Создан новый чат №' + chat.id + '.';
   input.focus();
 });
 
+input.addEventListener('input', () => {
+  resizeInput();
+  submit.disabled = busy || activeChat === null || !input.value.trim();
+});
+input.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  if (!submit.disabled) form.requestSubmit();
+});
+window.addEventListener('resize', resizeInput);
+
 form.onsubmit = event => {
   event.preventDefault();
-  if (activeChat === null) return;
+  if (activeChat === null || !input.value.trim()) return;
   act(async () => {
     const prompt = input.value;
     const result = await post('/jobs', {prompt, chat_id: activeChat});
-    if (input.value === prompt) input.value = '';
+    if (input.value === prompt) setInput('');
     const {entry, output} = message(prompt);
     jobs.append(entry);
     follow({...result, status: 'pending'}, output);
     scrollToLatest();
-    await listChats();
+    renderChats(await read('/chats'));
   });
 };
 
 async function initialize() {
   setBusy(false);
   await act(async () => {
-    const chats = await listChats();
-    if (chats.length) await openChat(chats[0].id);
-    await refresh();
+    const chats = await read('/chats');
+    if (chats.length) await openChat(chats[0].id, chats);
+    else updateContext();
   });
 }
-paintGzhelBorder();
 enablePortraitGaze();
 initialize();

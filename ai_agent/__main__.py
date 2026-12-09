@@ -110,6 +110,7 @@ def main() -> None:
                 trace.record,
                 budget,
                 sum(row["total_tokens"] for row in store.usage()),
+                record_skill=lambda call_id, data: store.record_skill_call(job["trace"], call_id, data),
             )
             return agent.run(job["prompt"], history, memory, summary)
         except Exception as exc:
@@ -126,6 +127,8 @@ def main() -> None:
         while True:
             store.drain(run, until=job)
             result = store.get(job)
+            if result is None:
+                raise ValueError("Чат запроса удалён.")
             if result["status"] in {"done", "failed"}:
                 return result
             sleep(0.2)

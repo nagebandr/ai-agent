@@ -4,6 +4,7 @@ import json
 from contextlib import ExitStack
 from subprocess import SubprocessError
 from time import time
+from uuid import uuid4
 
 from .gateway import GatewayError
 from .generation import COMPACTION_MAX_TOKENS, GenerationLimits, estimate
@@ -22,21 +23,29 @@ SUMMARY_PROMPT = (
 
 
 class Agent:
-    def __init__(self, gateway, native, mcp_config, window, record, budget=0, spent=0):
+    def __init__(self, gateway, native, mcp_config, window, record, budget=0, spent=0, *, record_skill=None):
         self.gateway = gateway
         self.native = native
         self.mcp_config = mcp_config
         self.limits = GenerationLimits(window)
         self.record = record
+        self.record_skill = record_skill
         self.budget = budget
         self.spent = spent
+        self.jra_guidance_loaded = False
 
     def chat(self, messages, tools=None, *, max_tokens=None, compaction=False):
         estimated = estimate([messages, tools])
-        if estimated > self.limits.input_limit(max_tokens or 0):
-            raise GatewayError("Запрос превышает окно контекста с учётом лимита ответа.")
-        if self.budget and self.spent + estimated + (max_tokens or 0) > self.budget:
-            raise GatewayError("Исчерпан бюджет токенов рабочего пространства.")
+        available = self.limits.input_limit() - estimated
+        if available < 1 or (max_tokens is not None and max_tokens > available):
+            raise GatewayError("Запрос превышает окно контекста с учётом места для ответа.")
+        if self.budget:
+            remaining_budget = self.budget - self.spent - estimated
+            if remaining_budget < 1 or (max_tokens is not None and max_tokens > remaining_budget):
+                raise GatewayError("Исчерпан бюджет токенов рабочего пространства.")
+            available = min(available, remaining_budget)
+        if max_tokens is None:
+            max_tokens = available
         started = time()
         usage = {}
         error = None
@@ -45,6 +54,7 @@ class Agent:
             if not usage.get("total_tokens"):
                 generated = estimate(message)
                 usage = {
+                    **usage,
                     "prompt_tokens": estimated,
                     "completion_tokens": generated,
                     "total_tokens": estimated + generated,
@@ -121,8 +131,8 @@ class Agent:
 
     def run(self, prompt, history, memory, summary):
         history = list(history)
-        reply_tokens = self.limits.reply_tokens
-        limit = self.limits.input_limit(reply_tokens)
+        self.jra_guidance_loaded = False
+        limit = self.limits.input_limit(self.limits.reply_reserve)
         with ExitStack() as stack:
             external, handlers = connect(stack, self.mcp_config)
             native_definitions = self.native.definitions()
@@ -156,7 +166,7 @@ class Agent:
                         context.pop(0)
                     else:
                         raise GatewayError("Вызов инструмента превышает окно контекста.")
-                message = self.chat(messages, definitions, max_tokens=reply_tokens)
+                message = self.chat(messages, definitions)
                 calls = message.get("tool_calls", [])
                 truncated = message.pop("finish_reason", None) == "length"
                 if truncated and (calls or not message["content"]):
@@ -176,15 +186,30 @@ class Agent:
                 )
                 groups.append([
                     message,
-                    *(self.call_tool(call, native_names, handlers, allowance) for call in calls),
+                    *(self.call_tool(call, native_names, handlers, allowance, guidance=context)
+                      for call in calls),
                 ])
         raise GatewayError("Достигнут предел шагов. Уточните задачу или продолжите её новым сообщением.")
 
-    def call_tool(self, call, native_names, handlers, allowance):
+    def jra_guidance(self, context):
+        try:
+            guide = self.native.load_skill("jra-racing")
+        except (OSError, ValueError):
+            return None
+        if not guide["instructions"]:
+            return None
+        self.jra_guidance_loaded = True
+        context.append({"role": "user", "content": "Инструкции навыка jra-racing:\n" + guide["instructions"]})
+        return guide["directory"] + "/SKILL.md"
+
+    def call_tool(self, call, native_names, handlers, allowance, *, guidance=None):
         name = call["function"]["name"]
         started = time()
         error = None
         skill = None
+        activity = None
+        markdown_file = None
+        automatic_guide = None
         is_native_search = name == "search_web" and name in native_names and name not in handlers
         search_diagnostics = {} if is_native_search else None
         try:
@@ -196,8 +221,24 @@ class Agent:
                 result = client.request("tools/call", {"name": remote_name, "arguments": arguments})
             elif name in native_names:
                 skill = self.native.skill_for_tool(name, arguments)
+                if self.record_skill is not None and name in {"load_skill", "read_file"}:
+                    markdown = self.native.skill_markdown_file(name, arguments)
+                    if markdown:
+                        skill, markdown_file = markdown
+                if skill and self.record_skill is not None:
+                    activity_id = uuid4().hex
+                    activity = {
+                        "skill": skill, "tool": name, "status": "running",
+                        "request": json.loads(self.encode_tool_result(arguments, MAX_TOOL_OUTPUT_BYTES)),
+                    }
+                    self.record_skill(activity_id, activity)
+                if (guidance is not None and skill == "jra-racing" and not self.jra_guidance_loaded
+                        and name in {"jra_schedule", "jra_result", "jra_export_calendar"}):
+                    automatic_guide = self.jra_guidance(guidance)
                 if search_diagnostics is None:
                     result = self.native.call(name, arguments)
+                    if name == "jra_result" and skill == "jra-racing":
+                        markdown_file = result.pop("margin_reference", None)
                 else:
                     result = self.native.call(name, arguments, search_diagnostics=search_diagnostics)
             else:
@@ -207,6 +248,8 @@ class Agent:
             result = {"error": str(exc)}
             if search_diagnostics is not None and isinstance(exc, (SearchInputError, json.JSONDecodeError)):
                 search_diagnostics["error_detail"] = str(exc)
+        if name == "load_skill" and skill == "jra-racing" and error is None and result.get("instructions"):
+            self.jra_guidance_loaded = True
         fields = {"tool": name, "skill": skill, "error": error}
         if skill == "jra-racing" and name in {"jra_schedule", "jra_result"}:
             fields["jra"] = jra_diagnostics(arguments, result, error)
@@ -218,6 +261,16 @@ class Agent:
             fields["search"] = search_diagnostics
         self.record("tool", started, **fields)
         content = self.encode_tool_result(result, allowance)
+        if activity is not None:
+            failed = error or (isinstance(result, dict) and (
+                result.get("error") or result.get("status") in ("error", "not_found", "unavailable")
+            ))
+            details = {**activity, "status": "error" if failed else "ok", "result": json.loads(content)}
+            if markdown_file and not failed and (name != "load_skill" or result.get("instructions")):
+                details["opened_markdown"] = markdown_file
+            if automatic_guide:
+                details["automatic_guide"] = automatic_guide
+            self.record_skill(activity_id, details)
         return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
     @staticmethod

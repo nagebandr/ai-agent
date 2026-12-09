@@ -18,40 +18,43 @@
     <button id="new-chat" type="button" disabled>＋ Новый чат</button>
     <h2 id="chats-heading">Чаты</h2>
     <ul id="chat-list"></ul>
-    <div class="gzhel" aria-hidden="true"></div>
-    <details>
-      <summary>Расход токенов</summary>
-      <div id="usage"></div>
-    </details>
+    <button id="delete-all-chats" type="button" disabled>Удалить все чаты</button>
   </aside>
   <main aria-label="Чат">
     <figure class="portrait">
-      <div class="gzhel" aria-hidden="true"></div>
       <div class="portrait-photo">
-        <img src="/Putin.png" alt="Портрет Владимира Путина" width="365" height="547">
+        <img src="/Putin.png" alt="Портрет Владимира Владимировича Путина" width="365" height="547">
         <canvas aria-hidden="true" width="365" height="547"></canvas>
       </div>
-      <div class="gzhel" aria-hidden="true"></div>
-      <figcaption>Владимир Путин</figcaption>
+      <figcaption>Владимир Владимирович Путин</figcaption>
     </figure>
     <div id="transcript"><div id="jobs" aria-live="polite"></div></div>
     <div class="composer">
       <button id="reminder-alert" type="button" aria-live="polite" hidden></button>
-      <div class="gzhel" aria-hidden="true"></div>
       <p id="chat-status" role="status"></p>
       <p id="context-usage" data-window="__CONTEXT_WINDOW__">
-        <meter id="context-meter" min="0" max="__CONTEXT_WINDOW__" value="0"
-               aria-label="Заполнение контекста" hidden></meter>
-        <span id="context-label">Окно контекста · __CONTEXT_WINDOW__ токенов</span>
+        <progress id="context-meter" max="__CONTEXT_WINDOW__" value="0"
+                  aria-label="Заполнение контекста"></progress>
+        <span id="context-label">— / __CONTEXT_WINDOW__ токенов</span>
       </p>
-      <form>
-        <textarea id="prompt" rows="2" required maxlength="__PROMPT_LENGTH__"
+      <form id="chat-form">
+        <textarea id="prompt" rows="1" required maxlength="__PROMPT_LENGTH__"
                   aria-label="Сообщение" placeholder="Напишите сообщение"></textarea>
         <button type="submit" disabled>Отправить</button>
       </form>
     </div>
   </main>
 </div>
+<dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+  <form method="dialog">
+    <h2 id="delete-title"></h2>
+    <p id="delete-description"></p>
+    <div class="dialog-actions">
+      <button class="secondary" value="cancel" autofocus>Отмена</button>
+      <button class="danger" value="delete">Удалить</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="agenda-dialog" aria-labelledby="agenda-title">
   <div class="agenda-bar">
     <h2 id="agenda-title">Календарь</h2>
