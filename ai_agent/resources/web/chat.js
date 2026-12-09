@@ -266,7 +266,7 @@ function showActivity(entry, result) {
     list.replaceChildren(...calls.map((call, index) => renderSkill(
       call, oldToggles[index]?.getAttribute('aria-expanded') === 'true'
     )));
-    const paths = new Set(calls.map(call => call.opened_markdown).filter(Boolean));
+    const paths = new Set(calls.flatMap(call => [call.automatic_guide, call.opened_markdown]).filter(Boolean));
     const files = entry.querySelector('.skill-files');
     files.replaceChildren(...[...paths].map(path => {
       const file = document.createElement('li');

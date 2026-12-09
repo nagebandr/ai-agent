@@ -32,6 +32,7 @@ class Agent:
         self.record_skill = record_skill
         self.budget = budget
         self.spent = spent
+        self.jra_guidance_loaded = False
 
     def chat(self, messages, tools=None, *, max_tokens=None, compaction=False):
         estimated = estimate([messages, tools])
@@ -130,6 +131,7 @@ class Agent:
 
     def run(self, prompt, history, memory, summary):
         history = list(history)
+        self.jra_guidance_loaded = False
         limit = self.limits.input_limit(self.limits.reply_reserve)
         with ExitStack() as stack:
             external, handlers = connect(stack, self.mcp_config)
@@ -184,17 +186,30 @@ class Agent:
                 )
                 groups.append([
                     message,
-                    *(self.call_tool(call, native_names, handlers, allowance) for call in calls),
+                    *(self.call_tool(call, native_names, handlers, allowance, guidance=context)
+                      for call in calls),
                 ])
         raise GatewayError("Достигнут предел шагов. Уточните задачу или продолжите её новым сообщением.")
 
-    def call_tool(self, call, native_names, handlers, allowance):
+    def jra_guidance(self, context):
+        try:
+            guide = self.native.load_skill("jra-racing")
+        except (OSError, ValueError):
+            return None
+        if not guide["instructions"]:
+            return None
+        self.jra_guidance_loaded = True
+        context.append({"role": "user", "content": "Инструкции навыка jra-racing:\n" + guide["instructions"]})
+        return guide["directory"] + "/SKILL.md"
+
+    def call_tool(self, call, native_names, handlers, allowance, *, guidance=None):
         name = call["function"]["name"]
         started = time()
         error = None
         skill = None
         activity = None
         markdown_file = None
+        automatic_guide = None
         is_native_search = name == "search_web" and name in native_names and name not in handlers
         search_diagnostics = {} if is_native_search else None
         try:
@@ -217,8 +232,13 @@ class Agent:
                         "request": json.loads(self.encode_tool_result(arguments, MAX_TOOL_OUTPUT_BYTES)),
                     }
                     self.record_skill(activity_id, activity)
+                if (guidance is not None and skill == "jra-racing" and not self.jra_guidance_loaded
+                        and name in {"jra_schedule", "jra_result", "jra_export_calendar"}):
+                    automatic_guide = self.jra_guidance(guidance)
                 if search_diagnostics is None:
                     result = self.native.call(name, arguments)
+                    if name == "jra_result" and skill == "jra-racing":
+                        markdown_file = result.pop("margin_reference", None)
                 else:
                     result = self.native.call(name, arguments, search_diagnostics=search_diagnostics)
             else:
@@ -228,6 +248,8 @@ class Agent:
             result = {"error": str(exc)}
             if search_diagnostics is not None and isinstance(exc, (SearchInputError, json.JSONDecodeError)):
                 search_diagnostics["error_detail"] = str(exc)
+        if name == "load_skill" and skill == "jra-racing" and error is None and result.get("instructions"):
+            self.jra_guidance_loaded = True
         fields = {"tool": name, "skill": skill, "error": error}
         if skill == "jra-racing" and name in {"jra_schedule", "jra_result"}:
             fields["jra"] = jra_diagnostics(arguments, result, error)
@@ -246,6 +268,8 @@ class Agent:
             details = {**activity, "status": "error" if failed else "ok", "result": json.loads(content)}
             if markdown_file and not failed and (name != "load_skill" or result.get("instructions")):
                 details["opened_markdown"] = markdown_file
+            if automatic_guide:
+                details["automatic_guide"] = automatic_guide
             self.record_skill(activity_id, details)
         return {"role": "tool", "tool_call_id": call["id"], "content": content}
 

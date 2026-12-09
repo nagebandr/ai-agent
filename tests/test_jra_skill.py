@@ -52,6 +52,30 @@ class JRATests(unittest.TestCase):
         self.assertEqual(url, jra_skill.SCHEDULE_URL_TEMPLATE.format(year=2026))
         return BeautifulSoup(SCHEDULE, "html.parser")
 
+    def test_result_loads_and_records_margin_reference(self):
+        reference = self.root / "skills/jra-racing/references/symbols.md"
+        reference.parent.mkdir()
+        reference.write_text("- NK / Neck: Шея. Отставание на одну шею.\n", encoding="utf-8")
+        html = RESULTS.replace("<td>2:21.5</td><td></td>", "<td>2:21.5</td><td>NK</td>")
+        self.http.side_effect = [
+            BeautifulSoup(SCHEDULE, "html.parser"), BeautifulSoup(html, "html.parser"),
+        ]
+        activity = []
+        agent = Agent(None, self.native, None, 4096, lambda *_args, **_fields: None,
+                      record_skill=lambda _, details: activity.append(details))
+        message = agent.call_tool({
+            "id": "jra", "function": {"name": "jra_result", "arguments": '{"name":"Japan Cup","year":2026}'},
+        }, {"jra_result"}, {}, 4000, guidance=[])
+        response = json.loads(message["content"])
+        self.assertNotIn("margin_reference", response)
+        self.assertNotIn("symbols.md", message["content"])
+        self.assertIn("source", response["race"])
+        winner = response["items"][0]
+        self.assertEqual(winner["margin"], "Neck")
+        self.assertEqual(winner["margin_meaning"], "Шея. Отставание на одну шею.")
+        self.assertEqual(activity[-1]["opened_markdown"], "skills/jra-racing/references/symbols.md")
+        self.assertEqual(activity[-1]["automatic_guide"], "skills/jra-racing/SKILL.md")
+
     def test_schedule_and_results(self):
         schedule = self.native.call("jra_schedule", {"week_of": "2026-11-28", "grade": "G1"})
         self.assertEqual(schedule["items"][0]["date"], "2026-11-29")
@@ -117,6 +141,9 @@ class JRATests(unittest.TestCase):
 
             def chat(_, messages, tools, *, max_tokens):
                 if messages[-1]["role"] == "tool":
+                    self.assertEqual(sum("Инструкции навыка jra-racing" in (item.get("content") or "")
+                                         for item in messages), 1)
+                    self.assertTrue(any("Read JRA." in (item.get("content") or "") for item in messages))
                     result = json.loads(messages[-1]["content"])
                     return {"role": "assistant", "content": result["items"][0]["horse_name"]}, {}
                 self.assertIn("jra_result", {entry["function"]["name"] for entry in tools})

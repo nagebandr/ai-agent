@@ -67,7 +67,8 @@ JRA_TOOLS = [
     tool("jra_schedule", "Read the official JRA graded-race calendar. Continue at next_offset.", {
         **JRA_FILTERS, "offset": JRA_OFFSET,
     }, []),
-    tool("jra_result", "Read official results for one named JRA race. Continue at next_offset.", {
+    tool("jra_result", "Read official results for one named JRA race. Continue at next_offset. "
+         "For the gap between adjacent finishers, use the lower finisher's margin only.", {
         "name": STRING, "year": JRA_FILTERS["year"],
         "race_date": {"type": "string", "description": "ISO date when a race name is ambiguous"},
         "top": {"type": "integer", "minimum": 0, "description": "Default 3; 0 means all finishers"},
@@ -167,6 +168,36 @@ class NativeTools:
         if isinstance(result, dict):
             return result
         return {"path": target.relative_to(self.root).as_posix(), "events": len(races)}
+
+    def jra_result_with_reference(self, arguments):
+        result = jra_skill.result_page(**arguments)
+        rows = [
+            row for row in result.get("items", ())
+            if isinstance(row.get("margin"), str) and row["margin"]
+            and row["margin"][0].isalpha()
+        ] if result["status"] == "ok" else []
+        if not rows:
+            return result
+
+        path = self.skills[JRA_SKILL][1].parent / "references" / "symbols.md"
+        try:
+            reference = self.instructions.read_if_present(path)
+        except (OSError, ValueError):
+            return result
+        if not reference:
+            return result
+
+        meanings = {}
+        for line in reference.splitlines():
+            label, separator, meaning = line.removeprefix("- ").partition(":")
+            if line.startswith("- ") and separator:
+                for alias in label.split("/"):
+                    meanings[alias.strip().casefold()] = meaning.strip()
+        for row in rows:
+            if meaning := meanings.get(row["margin"].strip().casefold()):
+                row["margin_meaning"] = meaning
+        result["margin_reference"] = path.relative_to(self.root).as_posix()
+        return result
 
     def skill_for_tool(self, name, arguments):
         if name == "load_skill":
@@ -347,7 +378,7 @@ class NativeTools:
             if name == "jra_schedule":
                 return jra_skill.schedule_page(**arguments)
             if name == "jra_result":
-                return jra_skill.result_page(**arguments)
+                return self.jra_result_with_reference(arguments)
             if name == "jra_export_calendar":
                 return self.jra_export_calendar(**arguments)
         if self.criminal_code:
