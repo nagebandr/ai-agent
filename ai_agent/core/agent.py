@@ -4,6 +4,7 @@ import json
 from contextlib import ExitStack
 from subprocess import SubprocessError
 from time import time
+from uuid import uuid4
 
 from .gateway import GatewayError
 from .generation import COMPACTION_MAX_TOKENS, GenerationLimits, estimate
@@ -22,12 +23,13 @@ SUMMARY_PROMPT = (
 
 
 class Agent:
-    def __init__(self, gateway, native, mcp_config, window, record, budget=0, spent=0):
+    def __init__(self, gateway, native, mcp_config, window, record, budget=0, spent=0, *, record_skill=None):
         self.gateway = gateway
         self.native = native
         self.mcp_config = mcp_config
         self.limits = GenerationLimits(window)
         self.record = record
+        self.record_skill = record_skill
         self.budget = budget
         self.spent = spent
 
@@ -191,6 +193,7 @@ class Agent:
         started = time()
         error = None
         skill = None
+        activity = None
         is_native_search = name == "search_web" and name in native_names and name not in handlers
         search_diagnostics = {} if is_native_search else None
         try:
@@ -202,6 +205,13 @@ class Agent:
                 result = client.request("tools/call", {"name": remote_name, "arguments": arguments})
             elif name in native_names:
                 skill = self.native.skill_for_tool(name, arguments)
+                if skill and self.record_skill is not None:
+                    activity_id = uuid4().hex
+                    activity = {
+                        "skill": skill, "tool": name, "status": "running",
+                        "request": json.loads(self.encode_tool_result(arguments, MAX_TOOL_OUTPUT_BYTES)),
+                    }
+                    self.record_skill(activity_id, activity)
                 if search_diagnostics is None:
                     result = self.native.call(name, arguments)
                 else:
@@ -224,6 +234,13 @@ class Agent:
             fields["search"] = search_diagnostics
         self.record("tool", started, **fields)
         content = self.encode_tool_result(result, allowance)
+        if activity is not None:
+            failed = error or (isinstance(result, dict) and (
+                result.get("error") or result.get("status") in ("error", "not_found", "unavailable")
+            ))
+            self.record_skill(activity_id, {
+                **activity, "status": "error" if failed else "ok", "result": json.loads(content),
+            })
         return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
     @staticmethod
