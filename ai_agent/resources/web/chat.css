@@ -173,7 +173,7 @@ main {
   padding: 0;
   list-style: none;
 }
-.skill-list li, .skill-row {
+.skill-list > li, .skill-row {
   display: grid;
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
@@ -218,6 +218,8 @@ button.skill-toggle:hover:not(:disabled) { background: #e3eefb; }
   border-radius: .55rem;
   background: var(--porcelain);
 }
+.skill-files { margin: .2rem 0 0; padding-inline-start: 1.1rem; overflow-wrap: anywhere; }
+.skill-files-section { margin-top: .45rem; }
 .skill-payload[hidden] { display: none; }
 .skill-payload pre {
   margin: .2rem 0 0;

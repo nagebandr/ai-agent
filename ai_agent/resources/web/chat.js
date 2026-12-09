@@ -263,9 +263,19 @@ function showActivity(entry, result) {
   const signature = JSON.stringify(calls);
   if (list.signature !== signature) {
     const oldToggles = [...list.querySelectorAll('.skill-toggle')];
-    list.replaceChildren(...calls.map((call, index) =>
-      renderSkill(call, oldToggles[index]?.getAttribute('aria-expanded') === 'true')
-    ));
+    list.replaceChildren(...calls.map((call, index) => renderSkill(
+      call, oldToggles[index]?.getAttribute('aria-expanded') === 'true'
+    )));
+    const paths = new Set(calls.map(call => call.opened_markdown).filter(Boolean));
+    const files = entry.querySelector('.skill-files');
+    files.replaceChildren(...[...paths].map(path => {
+      const file = document.createElement('li');
+      const code = document.createElement('code');
+      code.textContent = path;
+      file.append(code);
+      return file;
+    }));
+    files.parentElement.hidden = !paths.size;
     list.signature = signature;
     list.parentElement.hidden = !calls.length;
   }
@@ -330,7 +340,16 @@ function message(prompt) {
   skillLabel.className = 'skill-label';
   skillLabel.textContent = 'Навыки:';
   skills.className = 'skill-list';
-  skillSection.append(skillLabel, skills);
+  const fileSection = document.createElement('div');
+  const fileLabel = document.createElement('p');
+  const files = document.createElement('ul');
+  fileSection.className = 'skill-files-section';
+  fileSection.hidden = true;
+  fileLabel.className = 'skill-label';
+  fileLabel.textContent = 'Материалы:';
+  files.className = 'skill-files';
+  fileSection.append(fileLabel, files);
+  skillSection.append(skillLabel, skills, fileSection);
   entry.append(heading, output, context, skillSection);
   return {entry, output};
 }

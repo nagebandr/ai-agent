@@ -182,6 +182,22 @@ class NativeTools:
                 return skill
         return None
 
+    def skill_markdown_file(self, tool, arguments):
+        if tool == "load_skill":
+            skill = self.skill_for_tool(tool, arguments)
+            if skill:
+                return skill, self.skills[skill][1].relative_to(self.root).as_posix()
+        elif tool == "read_file" and isinstance(arguments.get("path"), str):
+            try:
+                path = self.instructions.path(str(self.cwd / arguments["path"]))
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if path.suffix.lower() == ".md":
+                for skill, (_, instructions_path) in self.skills.items():
+                    if path.is_relative_to(instructions_path.parent):
+                        return skill, path.relative_to(self.root).as_posix()
+        return None
+
     def load_skill(self, name: str) -> dict:
         _, path = self.skills[name]
         return {

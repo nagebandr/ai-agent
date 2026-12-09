@@ -194,6 +194,7 @@ class Agent:
         error = None
         skill = None
         activity = None
+        markdown_file = None
         is_native_search = name == "search_web" and name in native_names and name not in handlers
         search_diagnostics = {} if is_native_search else None
         try:
@@ -205,6 +206,10 @@ class Agent:
                 result = client.request("tools/call", {"name": remote_name, "arguments": arguments})
             elif name in native_names:
                 skill = self.native.skill_for_tool(name, arguments)
+                if self.record_skill is not None and name in {"load_skill", "read_file"}:
+                    markdown = self.native.skill_markdown_file(name, arguments)
+                    if markdown:
+                        skill, markdown_file = markdown
                 if skill and self.record_skill is not None:
                     activity_id = uuid4().hex
                     activity = {
@@ -238,9 +243,10 @@ class Agent:
             failed = error or (isinstance(result, dict) and (
                 result.get("error") or result.get("status") in ("error", "not_found", "unavailable")
             ))
-            self.record_skill(activity_id, {
-                **activity, "status": "error" if failed else "ok", "result": json.loads(content),
-            })
+            details = {**activity, "status": "error" if failed else "ok", "result": json.loads(content)}
+            if markdown_file and not failed and (name != "load_skill" or result.get("instructions")):
+                details["opened_markdown"] = markdown_file
+            self.record_skill(activity_id, details)
         return {"role": "tool", "tool_call_id": call["id"], "content": content}
 
     @staticmethod

@@ -7,8 +7,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from ai_agent.core.agent import Agent
+from ai_agent.core.instructions import Instructions
 from ai_agent.core.store import Store
 from ai_agent.interfaces import web
+from ai_agent.tools.native import NativeTools
 
 
 class WebChatTests(unittest.TestCase):
@@ -88,6 +90,42 @@ class WebChatTests(unittest.TestCase):
             "request": {"name": "Japan Cup", "year": 2026},
             "result": {"status": "not_found", "items": []},
         }])
+
+    def test_skill_details_record_only_markdown_files_successfully_opened(self):
+        directory = self.root / "skills" / "jra-racing"
+        references = directory / "references"
+        references.mkdir(parents=True)
+        (directory / "SKILL.md").write_text("---\nname: jra-racing\ndescription: JRA\n---\nRead FAQ.")
+        (references / "symbols.md").write_text("Margin symbols")
+        (self.root / "notes.md").write_text("Regular workspace notes")
+        native = NativeTools(Instructions(self.root, None), self.root, None, "sh")
+        job = self.store.submit(".", "Объясни обозначение", "web", 1)
+
+        def run(row, history, memory, summary):
+            def record_skill(call_id, data):
+                self.store.record_skill_call(row["trace"], call_id, data)
+
+            agent = Agent(None, native, None, 4096, Mock(), record_skill=record_skill)
+            for tool, arguments in (
+                ("load_skill", {"name": "jra-racing"}),
+                ("read_file", {"path": "skills/jra-racing/SKILL.md"}),
+                ("read_file", {"path": "skills/jra-racing/references/missing.md"}),
+                ("read_file", {"path": "notes.md"}),
+                ("read_file", {"path": "skills/jra-racing/references/symbols.md"}),
+            ):
+                agent.call_tool({
+                    "id": tool, "function": {"name": tool, "arguments": json.dumps(arguments)},
+                }, {"load_skill", "read_file"}, {}, 1500)
+            return "Готово", history, summary
+
+        self.store.drain(run)
+        calls = self.store.get(job, activity=True)["skill_calls"]
+        self.assertEqual([call["status"] for call in calls], ["ok", "ok", "error", "ok"])
+        self.assertEqual([call["skill"] for call in calls], ["jra-racing"] * 4)
+        self.assertEqual([call.get("opened_markdown") for call in calls], [
+            "skills/jra-racing/SKILL.md", "skills/jra-racing/SKILL.md",
+            None, "skills/jra-racing/references/symbols.md",
+        ])
 
     def test_delete_routes_protect_active_work_and_keep_other_chat(self):
         second = self.store.new_chat()
