@@ -49,7 +49,13 @@ class GatewayClient:
                 message["finish_reason"] = "length"
             if raw.get("tool_calls"):
                 message["tool_calls"] = raw["tool_calls"]
-            return message, result.get("usage") or {}
+            usage = result.get("usage") or {}
+            timings = result.get("timings")
+            if isinstance(timings, dict):
+                speed = timings.get("predicted_per_second")
+                if type(speed) in (int, float) and 0 < speed < float("inf"):
+                    usage = {**usage, "generation_tps": speed}
+            return message, usage
         except HTTPError as error:
             raise GatewayError(f"HTTP {error.code}. Проверьте логи LiteLLM.") from error
         except OSError as error:

@@ -33,10 +33,16 @@ class Agent:
 
     def chat(self, messages, tools=None, *, max_tokens=None, compaction=False):
         estimated = estimate([messages, tools])
-        if estimated > self.limits.input_limit(max_tokens or 0):
-            raise GatewayError("Запрос превышает окно контекста с учётом лимита ответа.")
-        if self.budget and self.spent + estimated + (max_tokens or 0) > self.budget:
-            raise GatewayError("Исчерпан бюджет токенов рабочего пространства.")
+        available = self.limits.input_limit() - estimated
+        if available < 1 or (max_tokens is not None and max_tokens > available):
+            raise GatewayError("Запрос превышает окно контекста с учётом места для ответа.")
+        if self.budget:
+            remaining_budget = self.budget - self.spent - estimated
+            if remaining_budget < 1 or (max_tokens is not None and max_tokens > remaining_budget):
+                raise GatewayError("Исчерпан бюджет токенов рабочего пространства.")
+            available = min(available, remaining_budget)
+        if max_tokens is None:
+            max_tokens = available
         started = time()
         usage = {}
         error = None
@@ -45,6 +51,7 @@ class Agent:
             if not usage.get("total_tokens"):
                 generated = estimate(message)
                 usage = {
+                    **usage,
                     "prompt_tokens": estimated,
                     "completion_tokens": generated,
                     "total_tokens": estimated + generated,
@@ -121,8 +128,7 @@ class Agent:
 
     def run(self, prompt, history, memory, summary):
         history = list(history)
-        reply_tokens = self.limits.reply_tokens
-        limit = self.limits.input_limit(reply_tokens)
+        limit = self.limits.input_limit(self.limits.reply_reserve)
         with ExitStack() as stack:
             external, handlers = connect(stack, self.mcp_config)
             native_definitions = self.native.definitions()
@@ -156,7 +162,7 @@ class Agent:
                         context.pop(0)
                     else:
                         raise GatewayError("Вызов инструмента превышает окно контекста.")
-                message = self.chat(messages, definitions, max_tokens=reply_tokens)
+                message = self.chat(messages, definitions)
                 calls = message.get("tool_calls", [])
                 truncated = message.pop("finish_reason", None) == "length"
                 if truncated and (calls or not message["content"]):

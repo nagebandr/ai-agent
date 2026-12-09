@@ -57,4 +57,19 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(answer, "answer")
         self.assertEqual(remaining, history[2:])
         self.assertIn(summary, gateway.requests[-1][0][1]["content"])
-        self.assertEqual(gateway.requests[-1][2], agent.limits.reply_tokens)
+        messages, tools, maximum = gateway.requests[-1]
+        self.assertEqual(maximum, agent.limits.input_limit() - estimate([messages, tools]))
+
+    def test_regular_generation_uses_available_window_and_workspace_budget(self):
+        messages = [{"role": "user", "content": "Ответь подробно"}]
+        size = estimate([messages, None])
+        gateway = Gateway()
+        agent = Agent(gateway, None, None, 32768, lambda *_args, **_fields: None)
+        agent.chat(messages)
+        self.assertEqual(gateway.requests[-1][2], agent.limits.input_limit() - size)
+        self.assertGreater(gateway.requests[-1][2], 2048)
+
+        agent = Agent(gateway, None, None, 32768, lambda *_args, **_fields: None,
+                      budget=size + 3500, spent=500)
+        agent.chat(messages)
+        self.assertEqual(gateway.requests[-1][2], 3000)

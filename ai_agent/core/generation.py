@@ -29,5 +29,5 @@ class GenerationLimits:
         return remaining
 
     @property
-    def reply_tokens(self) -> int:
+    def reply_reserve(self) -> int:
         return min(2048, self.window // 8)
