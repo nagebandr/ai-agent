@@ -96,6 +96,25 @@ def _parse_do_submit(href: str) -> Optional[dict[str, str]]:
     }
 
 
+def _process_race_name(name: str) -> str:
+    """Переписывает название скачки в заголовочный регистр."""
+    name = name.replace("\n", " ")
+    if "(" in name:
+        l = name[:name.index("(") - 1]
+        r = name[name.index("(") - 1:]
+    else:
+        l, r = name, ""
+    words = l.split()
+    for i in range(len(words)):
+        word = words[i]
+        if word == "II":
+            continue
+        if word.lower() == word:
+            continue
+        words[i] = word.capitalize()
+    return " ".join(words) + r
+
+
 def _split_br(cell: Tag) -> tuple[str, str]:
     """Разделяет содержимое ячейки с <br/> на два значения."""
     parts = [
@@ -196,7 +215,7 @@ def get_schedule(
                 races.append(
                     {
                         "date": current_date,
-                        "name": current_name,
+                        "name": _process_race_name(current_name),
                         "grade": race_grade,
                         "racecourse": racecourse,
                         "distance_surface": distance_surface,
