@@ -24,6 +24,14 @@ def web_result(result):
     return result
 
 
+def _route_id(path: str, prefix: str) -> int | None:
+    number = path.removeprefix(prefix)
+    if number == path or not number.isascii() or not number.isdigit() or len(number) > 19:
+        return None
+    value = int(number)
+    return value if 0 < value < 2**63 else None
+
+
 def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
     stop = Event()
     agenda = Agenda(store)
@@ -78,14 +86,16 @@ def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
                 self.get_agenda()
             elif self.path == "/chats":
                 self.send(200, store.list_chats())
-            elif self.path.startswith("/chats/") and self.path[7:].isascii() and self.path[7:].isdigit() and len(self.path) < 25:
-                history = store.chat_jobs(int(self.path[7:]), activity=True)
+            elif self.path.startswith("/chats/"):
+                chat_id = _route_id(self.path, "/chats/")
+                history = store.chat_jobs(chat_id, activity=True) if chat_id else None
                 if history is None:
                     self.send(404, {"error": "Чат не найден."})
                 else:
                     self.send(200, [web_result(result) for result in history])
-            elif self.path.startswith("/jobs/") and self.path[6:].isascii() and self.path[6:].isdigit() and len(self.path) < 24:
-                job = store.get(int(self.path[6:]), activity=True)
+            elif self.path.startswith("/jobs/"):
+                job_id = _route_id(self.path, "/jobs/")
+                job = store.get(job_id, activity=True) if job_id else None
                 if job:
                     self.send(200, web_result(job))
                 else:
@@ -98,12 +108,8 @@ def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
                 return
             chat_id = None
             if self.path != "/chats":
-                number = self.path.removeprefix("/chats/")
-                if not self.path.startswith("/chats/") or not number.isascii() or not number.isdigit() or len(number) > 19:
-                    self.send(404, {"error": "Чат не найден."})
-                    return
-                chat_id = int(number)
-                if not 0 < chat_id < 2**63:
+                chat_id = _route_id(self.path, "/chats/")
+                if chat_id is None:
                     self.send(404, {"error": "Чат не найден."})
                     return
             try:

@@ -1,6 +1,7 @@
 """Write local events and optionally export OpenTelemetry spans via OTLP/HTTP."""
 
 import json
+from http.client import HTTPException
 from time import time
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -12,7 +13,7 @@ class Trace:
         self.job = job
         self.endpoint = endpoint
         self.spans = []
-        self.root = uuid4().hex[:16]
+        self.root = uuid4().hex[:16] if endpoint else None
 
     def record(self, kind, started, **fields):
         ended = time()
@@ -20,6 +21,8 @@ class Trace:
             "kind": kind, "job": self.job["id"], "time": started,
             "duration_ms": round((ended - started) * 1000), **fields,
         })
+        if self.root is None:
+            return
         span = {
             "traceId": self.job["trace"],
             "spanId": self.root if kind == "task" else uuid4().hex[:16],
@@ -47,5 +50,5 @@ class Trace:
             request = Request(self.endpoint, json.dumps(payload).encode(), {"Content-Type": "application/json"})
             with urlopen(request, timeout=3):
                 pass
-        except OSError as exc:
+        except (OSError, ValueError, HTTPException) as exc:
             self.store.record(self.job["trace"], {"kind": "otlp_error", "error": type(exc).__name__})

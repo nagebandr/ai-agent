@@ -144,9 +144,13 @@ function setBusy(value) {
 
 async function read(path, options) {
   const response = await fetch(path, options);
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
-  return result;
+  if (!response.ok) {
+    const result = await response.json().catch(() => null);
+    const error = new Error(result?.error || 'Ошибка HTTP ' + response.status);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
 }
 
 const contextUsage = document.querySelector('#context-usage');
@@ -316,12 +320,20 @@ function follow(result, output) {
 
 async function poll(id, output) {
   if (!output.isConnected) return;
+  let result;
   try {
-    const result = await read('/jobs/' + id);
-    if (output.isConnected) follow(result, output);
+    result = await read('/jobs/' + id);
   } catch (error) {
-    if (output.isConnected) output.textContent = error.message;
+    if (!output.isConnected) return;
+    if (!error.status || error.status >= 500) {
+      output.textContent = 'Связь прервалась. Проверяем статус запроса…';
+      setTimeout(() => poll(id, output), 2000);
+    } else {
+      output.textContent = error.message;
+    }
+    return;
   }
+  if (output.isConnected) follow(result, output);
 }
 
 function message(prompt) {
@@ -442,8 +454,11 @@ function confirmDelete(id, title) {
         activeChat = null;
         setInput('');
         jobs.replaceChildren();
-        if (chats.length) await openChat(chats[0].id, chats);
-        else updateContext();
+        if (chats.length) {
+          await openChat(chats[0].id, chats);
+          return;
+        }
+        updateContext();
       }
       renderChats(chats);
     }).then(() => {

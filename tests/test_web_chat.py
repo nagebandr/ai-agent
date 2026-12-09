@@ -136,12 +136,12 @@ class WebChatTests(unittest.TestCase):
             self.store.record_skill_call(row["trace"], "example", {"status": "ok"})
             return "Ответ", history, summary
 
-        def delete(handler, path):
+        def request(handler, method, path):
             instance = object.__new__(handler)
             instance.path = path
             instance.local = lambda: True
             instance.send = Mock()
-            instance.do_DELETE()
+            getattr(instance, method)()
             return instance.send.call_args.args
 
         class Server:
@@ -157,12 +157,20 @@ class WebChatTests(unittest.TestCase):
                 return False
 
             def serve_forever(server):
-                self.assertEqual(delete(server.handler, "/chats")[0], 409)
+                for prefix in ("/chats/", "/jobs/"):
+                    for value in ("0", "x", str(2**63)):
+                        self.assertEqual(request(server.handler, "do_GET", prefix + value)[0], 404)
+                self.assertEqual(request(server.handler, "do_GET", f"/jobs/{first_job}")[0], 200)
+                self.assertEqual(request(server.handler, "do_GET", f"/chats/{second}")[0], 200)
+                def delete(path):
+                    return request(server.handler, "do_DELETE", path)
+
+                self.assertEqual(delete("/chats")[0], 409)
                 self.store.drain(run)
-                self.assertEqual(delete(server.handler, "/chats/1"), (200, {"deleted": 1}))
+                self.assertEqual(delete("/chats/1"), (200, {"deleted": 1}))
                 self.assertIsNone(self.store.get(first_job))
                 self.assertTrue(self.store.get(second_job, activity=True)["skill_calls"])
-                self.assertEqual(delete(server.handler, "/chats"), (200, {"deleted": 1}))
+                self.assertEqual(delete("/chats"), (200, {"deleted": 1}))
                 self.assertEqual(self.store.list_chats(), [])
                 with closing(self.store.open()) as db:
                     for table in ("jobs", "memory", "state", "skill_calls"):

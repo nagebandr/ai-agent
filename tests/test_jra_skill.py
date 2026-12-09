@@ -1,6 +1,8 @@
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -89,6 +91,19 @@ class JRATests(unittest.TestCase):
         self.assertEqual(result["items"][0]["jockey"], "Jockey")
         self.assertEqual(result["items"][0]["sire"], "Sire")
         self.assertNotIn("corners", result["items"][0])
+
+    def test_cli_calendar_export_does_not_replace_existing_file(self):
+        target = self.root / "calendar.ics"
+        argv = ["jra_skill", "schedule", "--year", "2026", "--ics", str(target)]
+        with patch("sys.argv", argv), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            jra_skill.main()
+            content = target.read_bytes()
+            self.assertIn(b"DTSTART;VALUE=DATE:20261129\r\n", content)
+            target.write_bytes(b"existing calendar")
+            with self.assertRaises(SystemExit) as error:
+                jra_skill.main()
+            self.assertEqual(error.exception.code, 2)
+        self.assertEqual(target.read_bytes(), b"existing calendar")
 
     def test_results_link_horse_details_with_country_suffix(self):
         html = RESULTS.replace("Example Horse", "Example Horse (JPN)", 1).replace(
