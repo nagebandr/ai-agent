@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from markdown_it import MarkdownIt
 
 from ..core.generation import DEFAULT_CONTEXT_WINDOW
+from ..core.model_profiles import DEFAULT_MODEL, MODEL_CONTEXT_WINDOW, MODEL_LABELS
 from ..core.store import MAX_PROMPT_LENGTH
 from ..tools.agenda import Agenda
 
@@ -32,13 +33,30 @@ def _route_id(path: str, prefix: str) -> int | None:
     return value if 0 < value < 2**63 else None
 
 
-def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
+def _model_choice(model, label, short_label, window, *, checked):
+    return (
+        f'<label class="model-position" title="{label}">'
+        f'<input type="radio" name="model" value="{model}" data-window="{window}" '
+        f'data-label="{label}" aria-label="{label}"{" checked" if checked else ""}>'
+        f'<span>{short_label}</span></label>'
+    )
+
+
+def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW, *, default_model=DEFAULT_MODEL):
     stop = Event()
     agenda = Agenda(store)
     resources = files("ai_agent").joinpath("resources", "web")
+    profile_window = min(context_window, MODEL_CONTEXT_WINDOW)
+    default_window = profile_window if default_model in MODEL_LABELS else context_window
+    choices = [
+        _model_choice(model, label, label.rsplit(" · ", 1)[-1], profile_window, checked=model == default_model)
+        for model, label in MODEL_LABELS.items()
+    ]
+    if default_model not in MODEL_LABELS:
+        choices.insert(0, _model_choice("", "По умолчанию", "Авто", context_window, checked=True))
     page = resources.joinpath("index.html").read_text(encoding="utf-8").replace(
         "__PROMPT_LENGTH__", str(MAX_PROMPT_LENGTH)
-    ).replace("__CONTEXT_WINDOW__", str(context_window))
+    ).replace("__CONTEXT_WINDOW__", str(default_window)).replace("__MODEL_OPTIONS__", "\n".join(choices))
     static = {
         "/logo.png": ("images/logo.png", "image/png"),
         "/Putin.png": ("images/Putin.png", "image/png"),
@@ -163,7 +181,10 @@ def serve(store, run, cwd, port, context_window=DEFAULT_CONTEXT_WINDOW):
                 chat_id = payload.get("chat_id")
                 if chat_id is not None and (type(chat_id) is not int or not 0 < chat_id < 2**63):
                     raise ValueError("Некорректный номер чата.")
-                job = store.submit(cwd, payload["prompt"], "web", chat_id)
+                model = payload.get("model")
+                if model is not None and (not isinstance(model, str) or model not in MODEL_LABELS):
+                    raise ValueError("Выберите доступную модель.")
+                job = store.submit(cwd, payload["prompt"], "web", chat_id, model=model)
                 self.send(202, {"id": job})
             except (ValueError, KeyError, TypeError) as exc:
                 self.send(400, {"error": str(exc)})

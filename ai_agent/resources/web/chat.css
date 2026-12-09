@@ -271,8 +271,7 @@ article > h2 {
 .composer { padding-bottom: max(.85rem, env(safe-area-inset-bottom)); }
 #chat-form {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+  grid-template-columns: minmax(0, 1fr);
   gap: .5rem;
   padding: .55rem;
   border: 1px solid #a6bddb;
@@ -280,6 +279,51 @@ article > h2 {
   box-shadow: 0 .3rem 1rem #163f8612;
 }
 #chat-form:focus-within { border-color: #7197c7; }
+.composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .45rem;
+}
+#chat-model {
+  --inset: .2rem;
+  --positions: 3;
+  --position: 0;
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--positions), 1fr);
+  isolation: isolate;
+  padding: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: 1.5rem;
+  background: #eaf2fd;
+  color: var(--ink);
+}
+.model-thumb {
+  position: absolute;
+  z-index: -1;
+  inset: var(--inset) auto var(--inset) var(--inset);
+  width: calc((100% - 2 * var(--inset)) / var(--positions));
+  transform: translateX(calc(var(--position) * 100%));
+  transition: transform .16s ease;
+  border-radius: 1rem;
+  background: var(--blue);
+}
+.model-position { cursor: pointer; }
+.model-position input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.model-position span {
+  display: grid;
+  min-width: 2.55rem;
+  min-height: 2rem;
+  place-items: center;
+  border-radius: 1rem;
+  font-size: .8rem;
+  font-weight: 650;
+}
+.model-position input:checked + span { color: white; }
+.model-position input:focus-visible + span { outline: 2px solid #b82332; outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .model-thumb { transition: none; } }
 #prompt:focus { outline: none; }
 textarea {
   display: block;

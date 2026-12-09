@@ -1,6 +1,7 @@
 """Write local events and optionally export OpenTelemetry spans via OTLP/HTTP."""
 
 import json
+from contextlib import contextmanager
 from http.client import HTTPException
 from time import time
 from urllib.request import Request, urlopen
@@ -14,6 +15,22 @@ class Trace:
         self.endpoint = endpoint
         self.spans = []
         self.root = uuid4().hex[:16] if endpoint else None
+
+    def phase(self, kind, started):
+        self.store.record(self.job["trace"], {"kind": kind, "job": self.job["id"], "time": started})
+
+    @contextmanager
+    def model_switch(self, model):
+        started = time()
+        self.phase("model_switch_started", started)
+        error = None
+        try:
+            yield
+        except Exception as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            self.record("model_switch", started, model=model, error=error)
 
     def record(self, kind, started, **fields):
         ended = time()
