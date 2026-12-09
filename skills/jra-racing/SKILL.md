@@ -55,3 +55,5 @@ python -m ai_agent.tools.jra_skill result --name "Japan Cup" --year 2025 --top 3
 - ER: Excluded from running by stewards (Исключена стюардами)
 - FF: Fail to finish (Не финишировала / сошла)
 - DQ: Disqualified (Дисквалифицирована)
+
+Если не знаешь какое-то обозначение, то внимательно перечитай предыдущие пункты и проверь, что его там точно нет и только потом говори, что не знаешь!!!!
