@@ -2,13 +2,17 @@ import json
 import os
 import unittest
 from contextlib import closing
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from ai_agent.core.agent import Agent
 from ai_agent.core.instructions import Instructions
+from ai_agent.core.model_profiles import MODEL_LABELS
 from ai_agent.core.store import Store
+from ai_agent.core.telemetry import Trace
 from ai_agent.interfaces import web
 from ai_agent.tools.native import NativeTools
 
@@ -20,6 +24,85 @@ class WebChatTests(unittest.TestCase):
         with patch.dict(os.environ, {"AI_AGENT_STATE_DIR": directory.name}):
             self.root = Path(directory.name)
             self.store = Store(self.root)
+
+    def test_switch_and_work_have_separate_timers_in_live_status_and_history(self):
+        job = self.store.submit(".", "Запрос", "web", 1, model="qwen3-30b-a3b")
+
+        def run(row, history, memory, summary):
+            trace = Trace(self.store, row, None)
+            with trace.model_switch(row["model"]):
+                active = self.store.get(job, activity=True)
+                self.assertEqual(active["model_switch_started_at"], 100)
+                self.assertNotIn("work_started_at", active)
+                self.assertNotIn("model_switch_ms", active)
+            trace.phase("work_started", 108)
+            active = self.store.get(job, activity=True)
+            self.assertEqual(active["model_switch_ms"], 8000)
+            self.assertEqual(active["work_started_at"], 108)
+            trace.record("task", 108, work_started=True)
+            return "Ответ", history, summary
+
+        with patch("ai_agent.core.telemetry.time", side_effect=[100, 108, 111]):
+            self.store.drain(run)
+        result = self.store.chat_jobs(1, activity=True)[0]
+        self.assertEqual(result["model_switch_ms"], 8000)
+        self.assertEqual(result["duration_ms"], 3000)
+
+    def test_model_selection_survives_queue_and_migration(self):
+        legacy = self.store.submit(".", "Старый запрос", "cli", 1)
+        with closing(self.store.open()) as db, db:
+            db.execute("ALTER TABLE jobs DROP COLUMN model")
+        with patch.dict(os.environ, {"AI_AGENT_STATE_DIR": str(self.store.directory.parent)}):
+            store = Store(self.root)
+        seen = []
+
+        def run(row, history, memory, summary):
+            seen.append((row["model"], len(history)))
+            return "Ответ", history, summary
+
+        class Server:
+            server_port = 8765
+
+            def __init__(self, address, handler):
+                self.handler = handler
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def serve_forever(server):
+                request = object.__new__(server.handler)
+                request.local = lambda: True
+                request.send = Mock()
+                request.path = "/"
+                request.do_GET()
+                page = request.send.call_args.args[1]
+                for model, label in MODEL_LABELS.items():
+                    self.assertIn(f'value="{model}"', page)
+                    self.assertIn(label, page)
+
+                request.path = "/jobs"
+                for model, status in (("qwen3-30b-a3b", 202), ("qwen3.5-35b-a3b", 202), ([], 400), ("other", 400)):
+                    payload = json.dumps({"prompt": "Запрос", "chat_id": 1, "model": model}).encode()
+                    request.headers = Message()
+                    request.headers["Content-Type"] = "application/json"
+                    request.headers["Content-Length"] = str(len(payload))
+                    request.rfile = BytesIO(payload)
+                    request.do_POST()
+                    code, result = request.send.call_args.args
+                    self.assertEqual(code, status)
+                    if code == 202:
+                        self.assertEqual(store.get(result["id"])["model"], model)
+
+        with patch.object(web, "ThreadingHTTPServer", Server), patch.object(web, "Thread"), patch("builtins.print"):
+            web.serve(store, run, ".", 8765)
+
+        self.assertIsNone(store.get(legacy)["model"])
+        store.drain(run)
+        self.assertEqual(seen, [(None, 0), ("qwen3-30b-a3b", 2), ("qwen3.5-35b-a3b", 4)])
+        self.assertEqual([job["model"] for job in store.chat_jobs(1)], ["qwen3.5-35b-a3b", "qwen3-30b-a3b", None])
 
     def test_context_only_uses_the_latest_regular_model_call(self):
         job = self.store.submit(".", "Проверь", "web", 1)
@@ -136,12 +219,12 @@ class WebChatTests(unittest.TestCase):
             self.store.record_skill_call(row["trace"], "example", {"status": "ok"})
             return "Ответ", history, summary
 
-        def delete(handler, path):
+        def request(handler, method, path):
             instance = object.__new__(handler)
             instance.path = path
             instance.local = lambda: True
             instance.send = Mock()
-            instance.do_DELETE()
+            getattr(instance, method)()
             return instance.send.call_args.args
 
         class Server:
@@ -157,12 +240,20 @@ class WebChatTests(unittest.TestCase):
                 return False
 
             def serve_forever(server):
-                self.assertEqual(delete(server.handler, "/chats")[0], 409)
+                for prefix in ("/chats/", "/jobs/"):
+                    for value in ("0", "x", str(2**63)):
+                        self.assertEqual(request(server.handler, "do_GET", prefix + value)[0], 404)
+                self.assertEqual(request(server.handler, "do_GET", f"/jobs/{first_job}")[0], 200)
+                self.assertEqual(request(server.handler, "do_GET", f"/chats/{second}")[0], 200)
+                def delete(path):
+                    return request(server.handler, "do_DELETE", path)
+
+                self.assertEqual(delete("/chats")[0], 409)
                 self.store.drain(run)
-                self.assertEqual(delete(server.handler, "/chats/1"), (200, {"deleted": 1}))
+                self.assertEqual(delete("/chats/1"), (200, {"deleted": 1}))
                 self.assertIsNone(self.store.get(first_job))
                 self.assertTrue(self.store.get(second_job, activity=True)["skill_calls"])
-                self.assertEqual(delete(server.handler, "/chats"), (200, {"deleted": 1}))
+                self.assertEqual(delete("/chats"), (200, {"deleted": 1}))
                 self.assertEqual(self.store.list_chats(), [])
                 with closing(self.store.open()) as db:
                     for table in ("jobs", "memory", "state", "skill_calls"):

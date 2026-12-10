@@ -26,14 +26,13 @@
 | Шаг | Команда |
 | --- | --- |
 | Подготовить окружение и установить зависимости | [Настройка через uv или venv](DOCUMENTATION.md#1-установить-агент-и-litellm) |
-| Скачать веса | [Скачивание GGUF в соседнюю папку `models` с проверкой SHA-256](DOCUMENTATION.md#2-скачать-qwen-и-запустить-модель-в-первом-терминале) |
-| **Терминал 1** · запустить Qwen | `../llama.cpp/build/bin/llama-server -m ../models/qwen3-14b-abliterated/Qwen3-14B-abliterated.Q4_K_M.gguf --alias qwen3-14b-abliterated --host 127.0.0.1 --port 8080 --ctx-size 32768 --parallel 1 --n-gpu-layers all --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --jinja` |
+| **Терминал 1** · запустить Qwen | `bash model-router/run.sh` для трёх моделей из кеша WSL. [Пути к весам и отдельный запуск 14B](DOCUMENTATION.md#2-скачать-qwen-и-запустить-модель-в-первом-терминале) |
 | **Терминал 2** · запустить шлюз | [Создайте ключ и запустите LiteLLM](DOCUMENTATION.md#3-запустить-litellm-во-втором-терминале) |
 | **Терминал 3** · открыть веб-интерфейс | [Передайте тот же ключ агенту и запустите веб](DOCUMENTATION.md#4-проверить-ответ-и-открыть-веб-в-третьем-терминале) |
 
 [Запуск окон из Docker в WSLg](DOCUMENTATION.md#6-открыть-окно-из-docker-в-wslg)
 
-Веб-интерфейс доступен по адресу `http://127.0.0.1:8765`. По умолчанию используется Qwen3-14B Abliterated, GGUF Q4_K_M. [Файл модели](https://huggingface.co/mradermacher/Qwen3-14B-abliterated-GGUF/blob/main/Qwen3-14B-abliterated.Q4_K_M.gguf)
+Веб-интерфейс доступен по адресу `http://127.0.0.1:8765`. Переключатель рядом с кнопкой отправки выбирает модель для следующего сообщения. По умолчанию выбран профиль Qwen3-14B Abliterated. Время смены модели показывается отдельно от времени работы агента.
 
 Агент передаёт модели текущую дату по часам сервера. Веб показывает ответы в Markdown. Под ответом модели видно, на сколько токенов изменился контекст, а полоса у поля ввода показывает текущее заполнение окна. Знак ≈ означает расчётную оценку.
 
@@ -69,7 +68,7 @@ flowchart LR
     Worker --> Agent["Цикл агента"]
     Agent --> Gateway["GatewayClient"]
     Gateway --> Proxy["LiteLLM · 4000"]
-    Proxy --> Model["llama.cpp · Qwen3-14B · 8080"]
+    Proxy --> Model["llama.cpp · Qwen 14B / 30B / 35B · 8080"]
     Agent --> Local["Файлы, календарь и напоминания"]
     Agent --> Docker["Docker · shell и MCP"]
     Agent --> Network["JRA, веб-поиск, УК РФ и умный дом"]

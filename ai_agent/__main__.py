@@ -1,5 +1,6 @@
 import json
 from argparse import ArgumentParser
+from dataclasses import replace
 from os import environ
 from pathlib import Path
 from time import sleep, time
@@ -8,12 +9,16 @@ from .core.agent import Agent
 from .core.gateway import GatewayClient
 from .core.generation import DEFAULT_CONTEXT_WINDOW, GenerationLimits
 from .core.instructions import Instructions
+from .core.model_profiles import DEFAULT_MODEL, MODEL_CONTEXT_WINDOW, MODEL_LABELS
+from .core.model_router import ModelRouter
 from .core.store import Store
 from .core.telemetry import Trace
 from .interfaces.telegram import TelegramBot, TelegramClient
 from .interfaces.web import serve
 from .tools.agenda import Agenda
 from .tools.native import NativeTools
+
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:4000/v1"
 
 
 def main() -> None:
@@ -88,25 +93,38 @@ def main() -> None:
         parser.error(str(exc))
     relative_cwd = cwd.relative_to(root).as_posix()
     gateway = GatewayClient(
-        url=environ.get("AI_AGENT_GATEWAY_URL", "http://127.0.0.1:4000/v1"),
-        model=environ.get("AI_AGENT_MODEL", "qwen3-14b-abliterated"),
+        url=environ.get("AI_AGENT_GATEWAY_URL", DEFAULT_GATEWAY_URL),
+        model=environ.get("AI_AGENT_MODEL", DEFAULT_MODEL),
         api_key=environ.get("AI_AGENT_GATEWAY_KEY"),
     )
+    router_url = environ.get("AI_AGENT_MODEL_ROUTER_URL")
+    if router_url is None and gateway.url.rstrip("/") == DEFAULT_GATEWAY_URL:
+        router_url = "http://127.0.0.1:8080"
+    router = ModelRouter(router_url) if router_url else None
 
     def run(job, history, memory, summary):
         trace = Trace(store, job, environ.get("AI_AGENT_OTLP_TRACES_URL"))
         started = time()
         error = None
+        work_started = False
         try:
+            model = job["model"]
+            job_gateway = replace(gateway, model=model) if model else gateway
+            window = min(args.context_window, MODEL_CONTEXT_WINDOW) if model else args.context_window
+            if router is not None and job_gateway.model in MODEL_LABELS:
+                router.prepare(job_gateway.model, trace.model_switch)
+            started = time()
+            trace.phase("work_started", started)
+            work_started = True
             tools = NativeTools(
                 instructions, instructions.path(job["cwd"]), args.docker_image, args.shell,
                 agenda=agenda, wslg_gui=args.wslg_gui,
             )
             agent = Agent(
-                gateway,
+                job_gateway,
                 tools,
                 args.mcp_config,
-                args.context_window,
+                window,
                 trace.record,
                 budget,
                 sum(row["total_tokens"] for row in store.usage()),
@@ -117,7 +135,7 @@ def main() -> None:
             error = type(exc).__name__
             raise
         finally:
-            trace.record("task", started, error=error, source=job["source"])
+            trace.record("task", started, error=error, source=job["source"], work_started=work_started)
             trace.export()
 
     selected_chat = args.chat
@@ -147,7 +165,7 @@ def main() -> None:
         elif args.usage:
             print(json.dumps(store.usage(), ensure_ascii=False, indent=2))
         elif args.web:
-            serve(store, run, relative_cwd, args.port, args.context_window)
+            serve(store, run, relative_cwd, args.port, args.context_window, default_model=gateway.model)
         elif args.telegram:
             owner = environ.get("AI_AGENT_TELEGRAM_OWNER_ID", "")
             if not owner.isascii() or not owner.isdecimal():

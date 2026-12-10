@@ -97,9 +97,7 @@ def _read_page(url):
     raise ValueError("Слишком много перенаправлений.")
 
 
-def _duckduckgo(query, region, timelimit, safesearch, max_results, page):
-    if page != 1:
-        raise ValueError("Для следующих страниц выдачи установите ddgs.")
+def _duckduckgo(query, region, timelimit, safesearch, max_results):
     params = {"q": query, "kl": region, "kp": {"on": "1", "moderate": "-1", "off": "-2"}[safesearch]}
     if timelimit:
         params["df"] = timelimit
@@ -137,11 +135,11 @@ class SearchInputError(ValueError):
     """The search settings were rejected before calling a provider."""
 
 
-def _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results, page):
+def _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results):
     attempt = {"engine": "html", "route": "duckduckgo"}
     attempts.append(attempt)
     try:
-        rows = _duckduckgo(query, region, timelimit, safesearch, max_results, page)
+        rows = _duckduckgo(query, region, timelimit, safesearch, max_results)
     except (OSError, ValueError) as error:
         attempt.update(status="error", error=type(error).__name__)
         http_error = error if isinstance(error, PageStatusError) else error.__cause__
@@ -197,7 +195,9 @@ def search_web(query, max_results=5, backend="auto", region="ru-ru",
     except ImportError:
         if backend not in ("auto", "duckduckgo"):
             raise SearchInputError("Для выбора поискового сервиса установите ddgs.") from None
-        return _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results, page)
+        if page != 1:
+            raise SearchInputError("Для следующих страниц выдачи установите ddgs.") from None
+        return _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results)
 
     search = DDGS(timeout=8)
     backends = (PREFERRED_SEARCH_BACKENDS, "auto") if backend == "auto" else (backend,)
@@ -220,7 +220,7 @@ def search_web(query, max_results=5, backend="auto", region="ru-ru",
 
     if backend in ("auto", "duckduckgo") and page == 1:
         try:
-            return _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results, page)
+            return _search_duckduckgo(attempts, query, region, timelimit, safesearch, max_results)
         except (OSError, ValueError) as error:
             failures.append(f"резервный DuckDuckGo: {error}")
     raise ValueError("Поиск не вернул выдачу: " + "; ".join(failures))

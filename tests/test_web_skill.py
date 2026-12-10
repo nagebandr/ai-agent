@@ -87,8 +87,12 @@ class WebSkillTests(unittest.TestCase):
 
         with (
             patch.dict("sys.modules", {"ddgs": None}),
-            patch.object(web_skill, "_read_page", side_effect=web_skill.PageStatusError(202)),
+            patch.object(web_skill, "_read_page", side_effect=web_skill.PageStatusError(202)) as read,
         ):
+            no_provider = call(page=2)
+            self.assertEqual(no_provider["attempts"], [])
+            self.assertIn("ddgs", no_provider["error_detail"])
+            read.assert_not_called()
             failed = call()
         self.assertEqual(failed["query_length"], len(query))
         self.assertEqual(failed["attempts"][0]["route"], "duckduckgo")

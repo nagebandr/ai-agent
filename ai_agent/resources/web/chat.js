@@ -111,6 +111,10 @@ const submit = form.querySelector('button[type="submit"]');
 const chatStatus = document.querySelector('#chat-status');
 const chatList = document.querySelector('#chat-list');
 const input = document.querySelector('#prompt');
+const modelPicker = document.querySelector('#chat-model');
+const modelChoices = [...modelPicker.querySelectorAll('input[type="radio"]')];
+const modelLabels = new Map(modelChoices.map(choice => [choice.value, choice.dataset.label]));
+let selectedModel = modelChoices.find(choice => choice.checked);
 const drafts = new Map();
 let activeChat = null;
 let busy = true;
@@ -144,12 +148,15 @@ function setBusy(value) {
 
 async function read(path, options) {
   const response = await fetch(path, options);
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
-  return result;
+  if (!response.ok) {
+    const result = await response.json().catch(() => null);
+    const error = new Error(result?.error || 'Ошибка HTTP ' + response.status);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
 }
 
-const contextUsage = document.querySelector('#context-usage');
 const contextMeter = document.querySelector('#context-meter');
 const contextLabel = document.querySelector('#context-label');
 const tokenNumber = new Intl.NumberFormat('ru');
@@ -163,20 +170,27 @@ function contextText(context, window) {
 
 function updateContext() {
   let context;
+  let contextModel;
   for (const entry of jobs.children) {
     const next = entry.context;
     const label = entry.querySelector('.message-context');
     const parts = [];
+    if (entry.model) parts.push(modelLabels.get(entry.model) ?? entry.model);
     if (next) {
-      const before = context?.used ?? 0;
-      const estimated = context?.estimated || next.estimated;
+      const previous = contextModel === entry.model && context?.window === next.window ? context : null;
+      const before = previous?.used ?? 0;
+      const estimated = previous?.estimated || next.estimated;
       const delta = tokenDelta.format(next.used - before);
       parts.push('Контекст ' + (estimated ? '≈' : '') + delta + ' токенов');
       label.title = tokenNumber.format(before) + ' → ' + tokenNumber.format(next.used) + ' токенов';
       context = next;
+      contextModel = entry.model;
+    }
+    if (Number.isFinite(entry.modelSwitchMs)) {
+      parts.push('Смена модели ' + perfNumber.format(entry.modelSwitchMs / 1000) + ' с');
     }
     if (Number.isFinite(entry.durationMs)) {
-      parts.push('Время ответа ' + perfNumber.format(entry.durationMs / 1000) + ' с');
+      parts.push('Работа ' + perfNumber.format(entry.durationMs / 1000) + ' с');
     }
     const speed = entry.generationSpeed;
     if (speed) {
@@ -186,18 +200,36 @@ function updateContext() {
     const text = parts.join(' · ');
     if (label.textContent !== text) label.textContent = text;
   }
-  contextMeter.max = context?.window ?? Number(contextUsage.dataset.window);
+  if (selectedModel.value && selectedModel.value !== contextModel) context = undefined;
+  contextMeter.max = context?.window ?? Number(selectedModel.dataset.window);
   contextMeter.value = context?.used ?? 0;
   contextLabel.textContent = contextText(context, contextMeter.max);
   contextMeter.setAttribute('aria-valuetext', contextLabel.textContent);
 }
 
-const jobStates = {pending: 'В очереди', running: 'В работе', failed: 'Ошибка'};
+modelPicker.style.setProperty('--positions', modelChoices.length);
+modelPicker.style.setProperty('--position', modelChoices.indexOf(selectedModel));
+modelPicker.addEventListener('change', event => {
+  selectedModel = event.target;
+  modelPicker.style.setProperty('--position', modelChoices.indexOf(selectedModel));
+  updateContext();
+});
+
+const jobStates = {pending: 'В очереди', failed: 'Ошибка'};
 
 function jobStatusText(result) {
-  const status = jobStates[result.status] || '';
-  if (result.status !== 'running' || !Number.isFinite(result.started_at)) return status;
-  const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - result.started_at));
+  if (result.status !== 'running') return jobStates[result.status] || '';
+  let status = 'Подготовка';
+  let started;
+  if (Number.isFinite(result.work_started_at)) {
+    status = 'В работе';
+    started = result.work_started_at;
+  } else if (Number.isFinite(result.model_switch_started_at) && !Number.isFinite(result.model_switch_ms)) {
+    status = 'Смена модели';
+    started = result.model_switch_started_at;
+  }
+  if (started === undefined) return status;
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - started));
   const minutes = Math.floor(elapsed / 60);
   const secondsLeft = String(elapsed % 60).padStart(2, '0');
   return status + ' · ' + minutes + ':' + secondsLeft;
@@ -296,7 +328,9 @@ function showResult(result, output) {
     status.textContent += (status.textContent ? '\n' : '') + result.answer;
   }
   const entry = output.parentElement;
+  entry.model = result.model;
   entry.context = result.context;
+  entry.modelSwitchMs = result.model_switch_ms;
   entry.durationMs = result.duration_ms;
   entry.generationSpeed = result.generation_speed;
   showActivity(entry, result);
@@ -316,12 +350,20 @@ function follow(result, output) {
 
 async function poll(id, output) {
   if (!output.isConnected) return;
+  let result;
   try {
-    const result = await read('/jobs/' + id);
-    if (output.isConnected) follow(result, output);
+    result = await read('/jobs/' + id);
   } catch (error) {
-    if (output.isConnected) output.textContent = error.message;
+    if (!output.isConnected) return;
+    if (!error.status || error.status >= 500) {
+      output.textContent = 'Связь прервалась. Проверяем статус запроса…';
+      setTimeout(() => poll(id, output), 2000);
+    } else {
+      output.textContent = error.message;
+    }
+    return;
   }
+  if (output.isConnected) follow(result, output);
 }
 
 function message(prompt) {
@@ -442,8 +484,11 @@ function confirmDelete(id, title) {
         activeChat = null;
         setInput('');
         jobs.replaceChildren();
-        if (chats.length) await openChat(chats[0].id, chats);
-        else updateContext();
+        if (chats.length) {
+          await openChat(chats[0].id, chats);
+          return;
+        }
+        updateContext();
       }
       renderChats(chats);
     }).then(() => {
@@ -478,11 +523,12 @@ form.onsubmit = event => {
   if (activeChat === null || !input.value.trim()) return;
   act(async () => {
     const prompt = input.value;
-    const result = await post('/jobs', {prompt, chat_id: activeChat});
+    const model = selectedModel.value || null;
+    const result = await post('/jobs', {prompt, chat_id: activeChat, model});
     if (input.value === prompt) setInput('');
     const {entry, output} = message(prompt);
     jobs.append(entry);
-    follow({...result, status: 'pending'}, output);
+    follow({...result, model, status: 'pending'}, output);
     scrollToLatest();
     renderChats(await read('/chats'));
   });

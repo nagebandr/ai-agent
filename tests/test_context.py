@@ -1,8 +1,11 @@
 import unittest
+from http.client import BadStatusLine
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from ai_agent.core.agent import SUMMARY_PROMPT, Agent
 from ai_agent.core.generation import COMPACTION_MAX_TOKENS, estimate
+from ai_agent.core.telemetry import Trace
 
 
 class Gateway:
@@ -19,6 +22,19 @@ class Gateway:
 
 
 class ContextTests(unittest.TestCase):
+    def test_optional_trace_export_cannot_replace_task_result(self):
+        job = {"id": 1, "trace": "test"}
+        for endpoint, error in (("invalid-url", None), ("http://example.test", BadStatusLine("broken"))):
+            with self.subTest(endpoint=endpoint):
+                store = Mock()
+                trace = Trace(store, job, endpoint)
+                trace.record("task", 0)
+                with patch("ai_agent.core.telemetry.urlopen", side_effect=error):
+                    trace.export()
+                self.assertEqual(store.record.call_args.args, ("test", {
+                    "kind": "otlp_error", "error": type(error).__name__ if error else "ValueError",
+                }))
+
     def test_large_history_is_compacted_in_order_and_output_is_reserved(self):
         gateway = Gateway()
         native = SimpleNamespace(

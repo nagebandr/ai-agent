@@ -46,7 +46,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS jobs (
                     id INTEGER PRIMARY KEY, cwd TEXT NOT NULL, prompt TEXT NOT NULL,
                     source TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-                    answer TEXT, trace TEXT NOT NULL, started_at REAL
+                    answer TEXT, trace TEXT NOT NULL, started_at REAL, model TEXT
                 );
                 CREATE TABLE IF NOT EXISTS chats (
                     id INTEGER PRIMARY KEY, deleted INTEGER NOT NULL DEFAULT 0
@@ -100,8 +100,11 @@ class Store:
                 columns = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
                 if "chat_id" not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN chat_id INTEGER NOT NULL DEFAULT 1")
-            if "started_at" not in {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}:
+            job_columns = {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}
+            if "started_at" not in job_columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN started_at REAL")
+            if "model" not in job_columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN model TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS memory_chat ON memory (chat_id)")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_chat ON jobs (chat_id)")
             db.execute("CREATE INDEX IF NOT EXISTS events_trace ON events (trace)")
@@ -160,19 +163,19 @@ class Store:
             if not db.execute("SELECT 1 FROM chats WHERE id = ? AND deleted = 0", (chat_id,)).fetchone():
                 return None
             rows = [dict(row) for row in db.execute("""
-                SELECT id, prompt, status, answer, started_at FROM jobs
+                SELECT id, prompt, status, answer, started_at, model FROM jobs
                 WHERE chat_id = ? ORDER BY id DESC
             """, (chat_id,))]
             if activity:
                 self.add_activity(db, rows)
             return rows
 
-    def submit(self, cwd, prompt: str, source: str, chat_id: int | None = None) -> int:
+    def submit(self, cwd, prompt: str, source: str, chat_id: int | None = None, *, model: str | None = None) -> int:
         with closing(self.open()) as db, db:
-            return self._submit(db, cwd, prompt, source, chat_id)
+            return self._submit(db, cwd, prompt, source, chat_id, model=model)
 
     @staticmethod
-    def _submit(db, cwd, prompt, source, chat_id):
+    def _submit(db, cwd, prompt, source, chat_id, *, model=None):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_LENGTH:
             raise ValueError(f"Введите сообщение длиной от 1 до {MAX_PROMPT_LENGTH} символов.")
         if chat_id is None:
@@ -182,11 +185,11 @@ class Store:
         ).fetchone()[0]
         job = db.execute(
             """
-            INSERT INTO jobs (id, cwd, prompt, source, trace, chat_id)
-            SELECT ?, ?, ?, ?, ?, id FROM chats
+            INSERT INTO jobs (id, cwd, prompt, source, trace, model, chat_id)
+            SELECT ?, ?, ?, ?, ?, ?, id FROM chats
             WHERE deleted = 0 AND id = coalesce(?, (SELECT max(id) FROM chats WHERE deleted = 0))
             """,
-            (next_id, cwd, prompt, source, uuid4().hex, chat_id),
+            (next_id, cwd, prompt, source, uuid4().hex, model, chat_id),
         )
         if not job.rowcount:
             raise ValueError("Чат не найден.")
@@ -242,7 +245,7 @@ class Store:
     def get(self, job: int, *, activity=False):
         with closing(self.open()) as db:
             row = db.execute(
-                "SELECT id, status, answer, started_at FROM jobs WHERE id = ?", (job,)
+                "SELECT id, status, answer, started_at, model FROM jobs WHERE id = ?", (job,)
             ).fetchone()
             if row is None:
                 return None
@@ -272,6 +275,8 @@ class Store:
             job = by_id[row["id"]]
             event = json.loads(row["data"])
             if event.get("kind") == "llm":
+                if not job["model"] and event.get("model") and not event.get("compaction"):
+                    job["model"] = event["model"]
                 usage = event.get("usage", {})
                 if type(usage.get("total_tokens")) is not int:
                     continue
@@ -291,7 +296,11 @@ class Store:
                         job["generation_speed"] = {
                             "tokens_per_second": generated * 1000 / duration, "estimated": True,
                         }
-            elif event.get("kind") == "task":
+            elif event.get("kind") in {"model_switch_started", "work_started"}:
+                job[event["kind"] + "_at"] = event["time"]
+            elif event.get("kind") == "model_switch":
+                job["model_switch_ms"] = event["duration_ms"]
+            elif event.get("kind") == "task" and event.get("work_started", True):
                 duration = event.get("duration_ms")
                 if type(duration) is int and duration >= 0:
                     job["duration_ms"] = duration

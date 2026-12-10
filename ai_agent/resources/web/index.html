@@ -32,7 +32,7 @@
     <div class="composer">
       <button id="reminder-alert" type="button" aria-live="polite" hidden></button>
       <p id="chat-status" role="status"></p>
-      <p id="context-usage" data-window="__CONTEXT_WINDOW__">
+      <p id="context-usage">
         <progress id="context-meter" max="__CONTEXT_WINDOW__" value="0"
                   aria-label="Заполнение контекста"></progress>
         <span id="context-label">— / __CONTEXT_WINDOW__ токенов</span>
@@ -40,7 +40,13 @@
       <form id="chat-form">
         <textarea id="prompt" rows="1" required maxlength="__PROMPT_LENGTH__"
                   aria-label="Сообщение" placeholder="Напишите сообщение"></textarea>
-        <button type="submit" disabled>Отправить</button>
+        <div class="composer-actions">
+          <div id="chat-model" role="radiogroup" aria-label="Модель для следующего сообщения">
+            <span class="model-thumb" aria-hidden="true"></span>
+            __MODEL_OPTIONS__
+          </div>
+          <button type="submit" disabled>Отправить</button>
+        </div>
       </form>
     </div>
   </main>

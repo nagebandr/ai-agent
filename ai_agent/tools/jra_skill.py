@@ -527,7 +527,9 @@ def calendar_text(races: list[dict[str, Any]]) -> str:
 
 
 def export_to_ics(races: list[dict[str, Any]], filepath: str) -> str:
-    Path(filepath).write_text(calendar_text(races), encoding="utf-8", newline="")
+    content = calendar_text(races)
+    with Path(filepath).open("x", encoding="utf-8", newline="") as stream:
+        stream.write(content)
     return filepath
 
 
@@ -613,7 +615,14 @@ def main() -> None:
             name_query=args.name,
         )
         if args.ics:
-            export_to_ics(data, args.ics)
+            if not data:
+                sched_parser.error("По выбранным условиям скачек нет.")
+            if Path(args.ics).suffix.lower() != ".ics":
+                sched_parser.error("Укажите путь к новому файлу .ics.")
+            try:
+                export_to_ics(data, args.ics)
+            except OSError as exc:
+                sched_parser.error(str(exc))
         pprint(data, sort_dicts=False)
 
     elif args.command == "week":
